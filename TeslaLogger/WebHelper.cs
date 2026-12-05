@@ -4978,7 +4978,7 @@ WHERE
 
                 using (HttpClient httpClient = new HttpClient())
                 {
-                    contents = wc.DownloadString("https://raw.githubusercontent.com/bassmaster187/TeslaLogger/master/TeslaLogger/Properties/AssemblyInfo.cs");
+                    contents = httpClient.GetStringAsync(versionURL).GetAwaiter().GetResult();
                 }
 
                 return contents.Trim();
