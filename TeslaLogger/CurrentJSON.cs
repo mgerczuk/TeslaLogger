@@ -1,4 +1,4 @@
-﻿using Newtonsoft.Json;
+using Newtonsoft.Json;
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
@@ -349,7 +349,10 @@ namespace TeslaLogger
 
         internal static void ToKVS(int CarInDB)
         {
-            KVS.InsertOrUpdate($"currentJSON_{CarInDB}", jsonStringHolder[CarInDB]);
+            if (jsonStringHolder.TryGetValue(CarInDB, out string jsonString))
+            {
+                KVS.InsertOrUpdate($"currentJSON_{CarInDB}", jsonString);
+            }
         }
 
         internal void FromKVS()
@@ -370,3 +373,4 @@ namespace TeslaLogger
         }
     }
 }
+

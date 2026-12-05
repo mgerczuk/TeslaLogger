@@ -1,4 +1,4 @@
-﻿using Exceptionless;
+using Exceptionless;
 using MySql.Data.MySqlClient;
 using Newtonsoft.Json;
 using System;
@@ -431,7 +431,7 @@ namespace TeslaLogger
                 return "?";
             }
 
-            if (vin.StartsWith("50E"))
+            if (vin.StartsWith("50E") || vin.StartsWith("7UU"))
             {
                 year = 0;
                 carType = "";
@@ -1292,34 +1292,35 @@ namespace TeslaLogger
 
                 if (File.Exists(filename))
                 {
-                    return File.ReadAllText(filename);
+                    return File.ReadAllText(filename).Trim();
                 }
-                else
+
+                // no VERSION file (Docker or tarball install): fall back to the HTTP API.
+                // short timeout: a still starting Grafana may accept the connection but not answer.
+                string host = Tools.IsDocker() ? "grafana:3000" : "localhost:3000";
+                using (HttpClient httpClient = new HttpClient())
                 {
-                    if (Tools.IsDocker())
-                    {
-                        string temp = null;
-                        using (WebClient wc = new WebClient())
-                        {
-                            temp = wc.DownloadString("http://grafana:3000/api/health");
-                            dynamic j = JsonConvert.DeserializeObject(temp);
-                            return j["version"];
-                        }
-                    }
+                    httpClient.Timeout = TimeSpan.FromSeconds(10);
+                    string temp = httpClient.GetStringAsync($"http://{host}/api/health").GetAwaiter().GetResult();
+                    dynamic j = JsonConvert.DeserializeObject(temp);
+                    return j["version"];
                 }
 
             }
             catch (Exception ex)
             {
-                if (ex is WebException we)
+                if (ex is HttpRequestException hre)
                 {
-                    if (we.Status == WebExceptionStatus.NameResolutionFailure)
+                    if (hre.InnerException is SocketException se)
                     {
-                        return "NRF";
-                    }
-                    else if (we.Status == WebExceptionStatus.ConnectFailure)
-                    {
-                        return "CF";
+                        if (se.SocketErrorCode == SocketError.HostNotFound)
+                        {
+                            return "NRF";
+                        }
+                        else if (se.SocketErrorCode == SocketError.ConnectionRefused)
+                        {
+                            return "CF";
+                        }
                     }
                 }
 
@@ -1497,7 +1498,7 @@ namespace TeslaLogger
         }
 
 
-        public static double CalculateBearing(double lat1, double lon1, double lat2, double lon2)
+        public static double CalculateBearing(double lat1, double lon1, double lat2, double lon2, bool reverse)
         {
             double dLon = ToRadians(lon2 - lon1);
             double lat1Rad = ToRadians(lat1);
@@ -1508,6 +1509,12 @@ namespace TeslaLogger
 
             double bearing = Math.Atan2(y, x);
             bearing = ToDegrees(bearing);
+
+            if(reverse)
+            {
+                bearing += 180;
+            }
+
             bearing = (bearing + 360) % 360; // Normalize to 0-360
 
             return bearing;
@@ -1745,7 +1752,7 @@ namespace TeslaLogger
                     // gzip copied file
                     ExecMono("/bin/gzip", targetFile);
                     // empty nohup.out
-                    ExecMono("/bin/sh", $"-c '/bin/echo > {nohup}'");
+                    File.WriteAllText(nohup, "");
                     // cleanup old logfile backups
                     // old means older than 90 days
                     DirectoryInfo di = new DirectoryInfo(LogDir);
@@ -1844,7 +1851,11 @@ namespace TeslaLogger
                     while (FreeDiskSpaceMB() < 1024 && retries < 32)
                     {
                         retries++;
-                        FileInfo fi = di.GetFiles().OrderBy(p => p.LastWriteTime).First<FileInfo>();
+                        // the loop above may already have deleted every backup file - without a file
+                        // left there is nothing to delete and First() would throw "Sequence contains no elements"
+                        FileInfo fi = di.GetFiles().OrderBy(p => p.LastWriteTime).FirstOrDefault();
+                        if (fi == null)
+                            break;
                         try
                         {
                             Logfile.Log("Housekeeping: (rule: at least 1024mb free) delete file " + fi.Name);
@@ -2060,9 +2071,10 @@ WHERE
         internal static void LogDiskUsage()
         {
             _ = ExecMono("/bin/df", "-k", true, true);
-            if (Directory.Exists(Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location) + "/backup"))
+            var backupPath = FileManager.GetBackupPath();
+            if (Directory.Exists(backupPath))
             {
-                _ = ExecMono("/usr/bin/du", "-sk " + Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location) + "/backup", true, true);
+                _ = ExecMono("/usr/bin/du", "-sk " + backupPath, true, true);
             }
             if (Directory.Exists(Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location) + "/Exception"))
             {
@@ -2284,7 +2296,11 @@ WHERE
         {
             try
             {
-                var ret = Tools.ExecMono("/home/cli/dotnet", "--info");
+                string ret = null;
+                if (IsDockerNET8())
+                    ret = Tools.ExecMono("/usr/bin/dotnet", "--info");
+                else
+                    ret = Tools.ExecMono("/home/cli/dotnet", "--info");
 
                 if (ret?.Contains("Version:") == true)
                 {
@@ -2292,7 +2308,7 @@ WHERE
                     if (m.Success)
                         return m.Groups[1].Value;
                 }
-            }
+                }
             catch (Exception ex)
             {
                 Logfile.Log(ex.ToString());
@@ -2402,34 +2418,136 @@ WHERE
                 ex.ToExceptionless().FirstCarUserID().Submit();
             }
         }
+
+        public static string GetDockerContainerImage(string containerName)
+        {
+            try
+            {
+                string socketPath = "/var/run/docker.sock";
+
+                var handler = new SocketsHttpHandler
+                {
+                    ConnectCallback = async (context, cancellationToken) =>
+                    {
+                        var socket = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
+                        var endpoint = new UnixDomainSocketEndPoint(socketPath);
+                        await socket.ConnectAsync(endpoint);
+                        return new NetworkStream(socket, ownsSocket: true);
+                    }
+                };
+
+                using var client = new HttpClient(handler);
+                var requestUri = $"http://localhost/containers/{containerName}/json";
+
+                var request = new HttpRequestMessage(HttpMethod.Get, requestUri);
+                var response = client.SendAsync(request).Result;
+
+                if (response.IsSuccessStatusCode)
+                {
+                    var content = response.Content.ReadAsStringAsync().Result;
+                    var json = JsonConvert.DeserializeObject<dynamic>(content);
+                    return json?.Config?.Image?.ToString() ?? json?.Image?.ToString();
+                }
+            }
+            catch (Exception ex)
+            {
+                Logfile.Log("Error getting Docker container image: " + ex.Message);
+            }
+
+            return null;
+        }
+
+        static bool? _composeIsLatest;
+        static DateTime _composeCheckTime = DateTime.MinValue;
+
+        public const int LATEST_COMPOSE_VERSION = 1;
+
+        public static int? DockerComposeVersion()
+        {
+            // The version is set in the docker-compose.yml as an environment variable
+            // on the teslalogger service. Not present on outdated compose files.
+            return int.TryParse(Environment.GetEnvironmentVariable("COMPOSE_VERSION"), out int version) ? version : (int?)null;
+        }
+
+        public static bool? DockerComposeIsLatest()
+        {
+            // true = latest, false = outdated, null = unknown (not in docker)
+            // The COMPOSE_VERSION env var is the source of truth: if it's not set,
+            // the compose file is outdated.
+            if (!Tools.IsDocker())
+                return null;
+
+            if (_composeIsLatest != null && (DateTime.UtcNow - _composeCheckTime).TotalMinutes < 10)
+                return _composeIsLatest;
+
+            int? composeVersion = DockerComposeVersion();
+            if (composeVersion == null)
+            {
+                _composeIsLatest = false;
+                _composeCheckTime = DateTime.UtcNow;
+                Logfile.Log("Docker compose check: COMPOSE_VERSION env var not set (outdated)");
+            }
+            else
+            {
+                _composeIsLatest = composeVersion == LATEST_COMPOSE_VERSION;
+                _composeCheckTime = DateTime.UtcNow;
+                Logfile.Log("Docker compose check: version " + composeVersion +
+                    (_composeIsLatest.Value ? " (latest)" : " (outdated, expected " + LATEST_COMPOSE_VERSION + ")"));
+            }
+
+            return _composeIsLatest;
+        }
     }
 
     public static class EventBuilderExtension
     {
         static String lastFirstCar;
+
+        // identifies this Teslalogger installation: tasker_hash of the first car (cached).
+        // used for Exceptionless user identity and for the central update log (update_log.php)
+        public static string GetFirstCarUserID()
+        {
+            return GetFirstCarUserID(out bool _);
+        }
+
+        // dbAnswered: the database replied, even if no car is configured yet - this distinguishes
+        // "database is still starting" (retry makes sense) from "fresh installation without cars" (retry is pointless)
+        public static string GetFirstCarUserID(out bool dbAnswered)
+        {
+            dbAnswered = false;
+
+            if (lastFirstCar != null)
+            {
+                dbAnswered = true;
+                return lastFirstCar;
+            }
+
+            using (MySqlConnection con = new MySqlConnection(DBHelper.DBConnectionstring))
+            {
+                con.Open();
+                dbAnswered = true;
+                using (MySqlCommand cmd = new MySqlCommand("SELECT tasker_hash FROM cars where length(tasker_hash) >= 8 limit 1", con))
+                {
+                    object o = cmd.ExecuteScalar()?.ToString();
+                    if (o is String && o.ToString().Length >= 8)
+                    {
+                        lastFirstCar = o.ToString();
+                        return lastFirstCar;
+                    }
+                }
+            }
+            return null;
+        }
+
         public static EventBuilder FirstCarUserID(this EventBuilder v)
         {
             try
             {
-                if (lastFirstCar != null)
-                    return v.SetUserIdentity(lastFirstCar);
-
-                using (MySqlConnection con = new MySqlConnection(DBHelper.DBConnectionstring))
-                {
-                    con.Open();
-                    using (MySqlCommand cmd = new MySqlCommand("SELECT tasker_hash FROM cars where length(tasker_hash) >= 8 limit 1", con))
-                    {
-                        object o = cmd.ExecuteScalar()?.ToString();
-                        if (o is String && o.ToString().Length >= 8)
-                        {
-                            lastFirstCar = o.ToString();
-                            return v.SetUserIdentity(o.ToString());
-                        }
-                    }
-                }
-
+                string firstCar = GetFirstCarUserID();
+                if (firstCar != null)
+                    return v.SetUserIdentity(firstCar);
             }
-            catch (Exception ex)
+            catch (Exception)
             {
                 // Logfile.Log(ex.ToString());
             }
@@ -2613,3 +2731,4 @@ WHERE
         }
     }
 }
+

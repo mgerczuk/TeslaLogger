@@ -1,4 +1,4 @@
-﻿using System.Reflection;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Runtime.CompilerServices;
 [assembly: AssemblyTrademark("")]
@@ -22,8 +22,9 @@ using System.Runtime.CompilerServices;
 // Sie können alle Werte angeben oder Standardwerte für die Build- und Revisionsnummern verwenden,
 // übernehmen, indem Sie "*" eingeben:
 // [assembly: AssemblyVersion("1.0.*")]
-[assembly: AssemblyVersion("1.63.13.0")] 
-[assembly: AssemblyFileVersion("1.63.13.0")]
+[assembly: AssemblyVersion("1.64.1.0")] 
+[assembly: AssemblyFileVersion("1.64.1.0")]
 
 [assembly: InternalsVisibleTo("UnitTestsTeslaloggerNET8")]
 [assembly: InternalsVisibleTo("UnitTestsTeslalogger")]
+

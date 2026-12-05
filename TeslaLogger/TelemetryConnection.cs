@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using TeslaLoggerNET8;
 
 namespace TeslaLogger
@@ -9,15 +9,15 @@ namespace TeslaLogger
 
         public static TelemetryConnection Instance(Car car)
         {
-            if (ApplicationSettings.Default.TelemetryServerType == "ZMQ")
+            if (TelemetrySettings.TelemetryServerType == "ZMQ")
             {
                 return new TelemetryConnectionZMQ(car);
             }
-            if (ApplicationSettings.Default.TelemetryServerType == "MQTT")
+            else if (TelemetrySettings.TelemetryServerType == "MQTT")
             {
                 return new TelemetryConnectionMqtt(car);
             }
-            else if (ApplicationSettings.Default.TelemetryServerType == "KAFKA")
+            else if (TelemetrySettings.TelemetryServerType == "KAFKA")
             {
                 return new TelemetryConnectionKafka(car);
             }
@@ -33,6 +33,11 @@ namespace TeslaLogger
         }
 
         public virtual void CloseConnection()
+        {
+
+        }
+
+        public virtual void StopConnection()
         {
 
         }

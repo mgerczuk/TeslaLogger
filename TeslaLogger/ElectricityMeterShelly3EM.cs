@@ -1,5 +1,6 @@
-﻿using System;
+using System;
 using System.Net;
+using System.Net.Http;
 using System.Runtime.Caching;
 using Exceptionless;
 using Newtonsoft.Json;
@@ -18,17 +19,15 @@ namespace TeslaLogger
         internal string mockup_status, mockup_shelly;
 
         Guid guid; // defaults to new Guid();
-        static WebClient client;
+        static readonly HttpClient client = new HttpClient(new HttpClientHandler
+        {
+            ServerCertificateCustomValidationCallback = (p1, p2, p3, p4) => true
+        }, true);
 
         public ElectricityMeterShelly3EM(string host, string paramater)
         {
             this.host = host;
             this.paramater = paramater;
-
-            if (client == null)
-            {
-                client = new WebClient();
-            }
         }
 
         string GetCurrentData()
@@ -49,7 +48,7 @@ namespace TeslaLogger
                 }
 
                 string url = host + "/status";
-                string lastJSON = client.DownloadString(url);
+                string lastJSON = client.GetStringAsync(url).GetAwaiter().GetResult();
 
                 MemoryCache.Default.Add(cacheKey, lastJSON, DateTime.Now.AddSeconds(10));
                 return lastJSON;
@@ -135,7 +134,7 @@ namespace TeslaLogger
                 if (mockup_shelly == null)
                 {
                     string url = host + "/shelly";
-                    j = client.DownloadString(url);
+                    j = client.GetStringAsync(url).GetAwaiter().GetResult();
                 }
                 else
                 {
@@ -160,3 +159,4 @@ namespace TeslaLogger
         }
     }
 }
+

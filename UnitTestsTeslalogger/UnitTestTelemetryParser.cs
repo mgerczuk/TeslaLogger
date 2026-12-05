@@ -1,4 +1,5 @@
-﻿using Microsoft.VisualStudio.TestTools.UnitTesting;
+using Microsoft.VisualStudio.TestTools.UnitTesting;
+using MySql.Data.MySqlClient;
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -614,8 +615,407 @@ namespace UnitTestsTeslalogger
             Assert.AreEqual(expectedACCharge, telemetryParser.acCharging);
         }
 
+        [TestMethod]
+        public void TimestampParsing_ConsistentLocalTime_ShortTimestamp()
+        {
+            Car c = new Car(0, "", "", 0, "", DateTime.Now, "", "", "", "", "", "5YJ3E7EA3LF700000", "", null, false);
+
+            var telemetry = new TelemetryParser(c);
+            telemetry.databaseCalls = false;
+
+            string jsonWithShortTimestamp = @"{""data"":[{""key"":""DCChargingEnergyIn"", ""value"":{""doubleValue"":1.9999999552965164}}], ""createdAt"":""2026-04-02T23:49:18.190024Z"", ""vin"":""5YJ3E7EA3LF700000"", ""isResend"":false}";
+
+            telemetry.handleMessageAsync(jsonWithShortTimestamp).Wait();
+
+            Assert.IsTrue(telemetry.lastMessageReceived > DateTime.MinValue);
+        }
+
+        [TestMethod]
+        public void TimestampParsing_ConsistentLocalTime_LongTimestamp()
+        {
+            Car c = new Car(0, "", "", 0, "", DateTime.Now, "", "", "", "", "", "5YJ3E7EA3LF700000", "", null, false);
+
+            var telemetry = new TelemetryParser(c);
+            telemetry.databaseCalls = false;
+
+            string jsonWithLongTimestamp = @"{""data"":[{""key"":""EstBatteryRange"", ""value"":{""doubleValue"":101.18083253102942}}, {""key"":""ChargerVoltage"", ""value"":{""doubleValue"":244.76099867373705}}, {""key"":""ACChargingEnergyIn"", ""value"":{""doubleValue"":2.1228333649660103}}, {""key"":""NumModuleTempMin"", ""value"":{""intValue"":10}}, {""key"":""TimeToFullCharge"", ""value"":{""doubleValue"":3.050000499933958}}], ""createdAt"":""2026-04-02T23:49:50.689564636Z"", ""vin"":""5YJ3E7EA3LF700000"", ""isResend"":false}";
+
+            telemetry.handleMessageAsync(jsonWithLongTimestamp).Wait();
+
+            Assert.IsTrue(telemetry.lastMessageReceived > DateTime.MinValue);
+        }
+
+        [TestMethod]
+        public void TimestampParsing_VerifyLocalTimeZoneHandling()
+        {
+            Car c = new Car(0, "", "", 0, "", DateTime.Now, "", "", "", "", "", "5YJ3E7EA3LF700000", "", null, false);
+
+            var telemetry = new TelemetryParser(c);
+            telemetry.databaseCalls = false;
+
+            string jsonWithUTCTimestamp = @"{""data"":[{""key"":""Soc"", ""value"":{""doubleValue"":50.5}}], ""createdAt"":""2026-04-02T23:49:18.190024Z"", ""vin"":""5YJ3E7EA3LF700000"", ""isResend"":false}";
+
+            telemetry.handleMessageAsync(jsonWithUTCTimestamp).Wait();
+
+            Assert.AreEqual(50.5, telemetry.lastSoc, 0.1);
+            Assert.IsTrue(telemetry.lastMessageReceived > DateTime.MinValue);
+        }
+
+        [TestMethod]
+        public void TimestampParsing_MultipleMessages_ConsistentBehavior()
+        {
+            Car c = new Car(0, "", "", 0, "", DateTime.Now, "", "", "", "", "", "5YJ3E7EA3LF700000", "", null, false);
+
+            var telemetry = new TelemetryParser(c);
+            telemetry.databaseCalls = false;
+
+            string[] jsonMessages = new string[]
+            {
+                @"{""data"":[{""key"":""DCChargingEnergyIn"", ""value"":{""doubleValue"":1.9999999552965164}}], ""createdAt"":""2026-04-02T23:49:18.190024Z"", ""vin"":""5YJ3E7EA3LF700000"", ""isResend"":false}",
+                @"{""data"":[{""key"":""EstBatteryRange"", ""value"":{""doubleValue"":101.18083253102942}}], ""createdAt"":""2026-04-02T23:49:50.689564636Z"", ""vin"":""5YJ3E7EA3LF700000"", ""isResend"":false}",
+                @"{""data"":[{""key"":""Soc"", ""value"":{""doubleValue"":75.0}}], ""createdAt"":""2026-04-03T00:15:30.123456789Z"", ""vin"":""5YJ3E7EA3LF700000"", ""isResend"":false}",
+                @"{""data"":[{""key"":""IdealBatteryRange"", ""value"":{""doubleValue"":250.5}}], ""createdAt"":""2026-04-03T01:00:00.9999999Z"", ""vin"":""5YJ3E7EA3LF700000"", ""isResend"":false}"
+            };
+
+            DateTime firstMessageTime = DateTime.MinValue;
+
+            for (int i = 0; i < jsonMessages.Length; i++)
+            {
+                telemetry.handleMessageAsync(jsonMessages[i]).Wait();
+                
+                if (i == 0)
+                {
+                    firstMessageTime = telemetry.lastMessageReceived;
+                }
+
+                Assert.IsTrue(telemetry.lastMessageReceived > DateTime.MinValue, $"Message {i} failed to update lastMessageReceived");
+            }
+
+            Assert.IsTrue(telemetry.lastMessageReceived >= firstMessageTime);
+            Assert.AreEqual(75.0, telemetry.lastSoc, 0.1);
+        }
+
+        [TestMethod]
+        public void Raven1()
+        {
+            Car c = new Car(0, "", "", 0, "", DateTime.Now, "", "", "", "", "", "5YJSA7E27LF000000", "", null, false);
+
+            var telemetry = new TelemetryParser(c);
+            telemetry.databaseCalls = false;
+
+            var lines = LoadData("../../testdata/Raven1.txt");
+
+            Assert.IsFalse(c.Raven);
+
+            for (int i = 0; i < lines.Count; i++)
+            {
+                telemetry.handleMessageAsync(lines[i]).Wait();
+                if (i == 0)
+                {
+                    Assert.IsTrue(c.Raven);
+                    Assert.AreEqual(142.3,telemetry.lastIdealBatteryRange, 0.1);
+                }
+            }
+            Assert.AreEqual(142.3, telemetry.lastIdealBatteryRange, 0.1);
+        }
+
+        [TestMethod]
+        public void Raven2()
+        {
+            Car c = new Car(0, "", "", 0, "", DateTime.Now, "", "", "", "", "", "5YJSA7E27LF000000", "", null, false);
+            c.Raven = true;
+
+            var telemetry = new TelemetryParser(c);
+            telemetry.databaseCalls = false;
+
+            var lines = LoadData("../../testdata/Raven2.txt");
+
+            for (int i = 0; i < lines.Count; i++)
+            {
+                telemetry.handleMessageAsync(lines[i]).Wait();
+                if (i == 18)
+                {
+                    Assert.IsTrue(c.Raven);
+                    Assert.AreEqual(476.1, telemetry.lastIdealBatteryRange, 0.1);
+                }
+            }
+            Assert.AreEqual(476.1, telemetry.lastIdealBatteryRange, 0.1);
+        }
+
+        [TestMethod]
+        public void InvalidValues()
+        {
+            Car c = new Car(0, "", "", 0, "", DateTime.Now, "", "", "", "", "", "5YJ3E7EA3LF700000", "", null, false);
+
+            var telemetry = new TelemetryParser(c);
+            telemetry.databaseCalls = false;
+
+            string jsonMessage = @"{ ""data"": [ { ""key"": ""IsolationResistance"", ""value"": { ""invalid"": true } }, { ""key"": ""Soc"", ""value"": { ""doubleValue"": 79.80604677695379 } }, { ""key"": ""SentryMode"", ""value"": { ""sentryModeStateValue"": ""SentryModeStateOff"" } }, { ""key"": ""ChargeLimitSoc"", ""value"": { ""intValue"": 80 } }, { ""key"": ""DestinationName"", ""value"": { ""invalid"": true } }, { ""key"": ""InsideTemp"", ""value"": { ""invalid"": true } }, { ""key"": ""TimeToFullCharge"", ""value"": { ""invalid"": true } }, { ""key"": ""BrickVoltageMax"", ""value"": { ""invalid"": true } }, { ""key"": ""Version"", ""value"": { ""stringValue"": ""2026.14.6"" } }, { ""key"": ""DetailedChargeState"", ""value"": { ""invalid"": true } }, { ""key"": ""MinutesToArrival"", ""value"": { ""invalid"": true } }, { ""key"": ""DoorState"", ""value"": { ""doorValue"": { } } }, { ""key"": ""FdWindow"", ""value"": { ""windowStateValue"": ""WindowStateClosed"" } }, { ""key"": ""NumBrickVoltageMax"", ""value"": { ""invalid"": true } }, { ""key"": ""FastChargerPresent"", ""value"": { ""invalid"": true } }, { ""key"": ""Locked"", ""value"": { ""booleanValue"": true } }, { ""key"": ""VehicleSpeed"", ""value"": { ""invalid"": true } }, { ""key"": ""ServiceMode"", ""value"": { ""booleanValue"": false } }, { ""key"": ""DCChargingEnergyIn"", ""value"": { ""doubleValue"": 30.119999326765537 } }, { ""key"": ""DCChargingPower"", ""value"": { ""doubleValue"": 0 } }, { ""key"": ""VehicleName"", ""value"": { ""stringValue"": ""MI-DC2"" } }, { ""key"": ""OutsideTemp"", ""value"": { ""invalid"": true } }, { ""key"": ""ChargeState"", ""value"": { ""invalid"": true } }, { ""key"": ""Trim"", ""value"": { ""stringValue"": ""P74D"" } }, { ""key"": ""PreconditioningEnabled"", ""value"": { ""booleanValue"": false } }, { ""key"": ""MilesToArrival"", ""value"": { ""invalid"": true } }, { ""key"": ""TpmsPressureFl"", ""value"": { ""invalid"": true } }, { ""key"": ""RdWindow"", ""value"": { ""windowStateValue"": ""WindowStateClosed"" } }, { ""key"": ""BrickVoltageMin"", ""value"": { ""invalid"": true } }, { ""key"": ""ExpectedEnergyPercentAtTripArrival"", ""value"": { ""invalid"": true } }, { ""key"": ""TpmsPressureRl"", ""value"": { ""invalid"": true } }, { ""key"": ""FpWindow"", ""value"": { ""windowStateValue"": ""WindowStateClosed"" } }, { ""key"": ""ModuleTempMin"", ""value"": { ""invalid"": true } }, { ""key"": ""ACChargingPower"", ""value"": { ""invalid"": true } }, { ""key"": ""CarType"", ""value"": { ""carTypeValue"": ""CarTypeModel3"" } }, { ""key"": ""DefrostForPreconditioning"", ""value"": { ""booleanValue"": false } }, { ""key"": ""PackVoltage"", ""value"": { ""invalid"": true } }, { ""key"": ""IdealBatteryRange"", ""value"": { ""invalid"": true } }, { ""key"": ""ACChargingEnergyIn"", ""value"": { ""doubleValue"": 31.2928893551909 } }, { ""key"": ""TpmsPressureFr"", ""value"": { ""invalid"": true } }, { ""key"": ""Gear"", ""value"": { ""invalid"": true } }, { ""key"": ""NumBrickVoltageMin"", ""value"": { ""invalid"": true } }, { ""key"": ""Odometer"", ""value"": { ""doubleValue"": 103359.29105322216 } }, { ""key"": ""PackCurrent"", ""value"": { ""invalid"": true } }, { ""key"": ""Location"", ""value"": { ""locationValue"": { ""latitude"": 52.194318, ""longitude"": 14.40854 } } }, { ""key"": ""RouteTrafficMinutesDelay"", ""value"": { ""invalid"": true } }, { ""key"": ""TpmsPressureRr"", ""value"": { ""invalid"": true } }, { ""key"": ""RpWindow"", ""value"": { ""windowStateValue"": ""WindowStateClosed"" } }, { ""key"": ""BatteryHeaterOn"", ""value"": { ""invalid"": true } } ], ""createdAt"": ""2026-06-07T05:52:43.492471734Z"", ""vin"": ""5YJ3E7EA3LF700000"" }";
+
+            DateTime firstMessageTime = DateTime.MinValue;
+
+            telemetry.handleMessageAsync(jsonMessage).Wait();
+            firstMessageTime = telemetry.lastMessageReceived;
+        }
+
+        [TestMethod]
+        public void LoginRespone_TokenExpired_FiresTokenRefreshedEventAndCallsGetToken()
+        {
+            Car c = new Car(0, "", "", 0, "", DateTime.Now, "", "", "", "", "", "5YJ3E7EA3LF700000", "", null, false);
+
+            var telemetry = new TelemetryParser(c);
+            telemetry.databaseCalls = false;
+
+            var testWebHelper = new TestWebHelper(c);
+            c.webhelper = testWebHelper;
+
+            bool tokenRefreshedEventFired = false;
+            telemetry.handleTokenRefreshed += (sender, e) => { tokenRefreshedEventFired = true; };
+
+            string json = @"{ ""Teslalogger"": ""LoginRespone"", ""Response"": { ""updated_vehicles"": 0, ""error"": ""token expired (401)"" } }";
+
+            telemetry.handleMessageAsync(json).Wait();
+
+            Assert.IsTrue(testWebHelper.getTokenCalled, "GetToken() should be called when the login fails with token expired!");
+            Assert.IsTrue(tokenRefreshedEventFired, "handleTokenRefreshed event should be fired after token refresh!");
+            Assert.AreEqual("Telemetry Login Error!!! Check Logfile!", c.CurrentJSON.FatalError);
+        }
+
+        [TestMethod]
+        public void LoginRespone_TokenExpired_TokenRefreshFails_DoesNotFireTokenRefreshedEvent()
+        {
+            Car c = new Car(0, "", "", 0, "", DateTime.Now, "", "", "", "", "", "5YJ3E7EA3LF700000", "", null, false);
+
+            var telemetry = new TelemetryParser(c);
+            telemetry.databaseCalls = false;
+            telemetry.tokenRefreshFailedBackoffMs = 0;
+
+            var testWebHelper = new TestWebHelper(c, failGetToken: true);
+            c.webhelper = testWebHelper;
+
+            bool tokenRefreshedEventFired = false;
+            telemetry.handleTokenRefreshed += (sender, e) => { tokenRefreshedEventFired = true; };
+
+            string json = @"{ ""Teslalogger"": ""LoginRespone"", ""Response"": { ""updated_vehicles"": 0, ""error"": ""token expired (401)"" } }";
+
+            telemetry.handleMessageAsync(json).Wait();
+
+            Assert.IsTrue(testWebHelper.getTokenCalled, "GetToken() should be called when the login fails with token expired!");
+            Assert.IsFalse(tokenRefreshedEventFired, "handleTokenRefreshed event should NOT be fired when the token refresh fails (no new token) - otherwise the client reconnects in a tight loop!");
+            Assert.AreEqual("Telemetry Login Error!!! Check Logfile!", c.CurrentJSON.FatalError);
+        }
+
+        [TestMethod]
+        public void LoginRespone_Ok_DoesNotFireTokenRefreshedEvent()
+        {
+            Car c = new Car(0, "", "", 0, "", DateTime.Now, "", "", "", "", "", "5YJ3E7EA3LF700000", "", null, false);
+
+            var telemetry = new TelemetryParser(c);
+            telemetry.databaseCalls = false;
+
+            var testWebHelper = new TestWebHelper(c);
+            c.webhelper = testWebHelper;
+
+            bool tokenRefreshedEventFired = false;
+            telemetry.handleTokenRefreshed += (sender, e) => { tokenRefreshedEventFired = true; };
+
+            string json = @"{ ""Teslalogger"": ""LoginRespone"", ""Config"": ""paid3"", ""Response"": { ""updated_vehicles"": ""1"" } }";
+
+            telemetry.handleMessageAsync(json).Wait();
+
+            Assert.IsFalse(tokenRefreshedEventFired, "handleTokenRefreshed event should NOT be fired on successful login!");
+            Assert.IsFalse(testWebHelper.getTokenCalled, "GetToken() should not be called on successful login!");
+            Assert.AreEqual(null, c.CurrentJSON.FatalError);
+        }
+
+        [TestMethod]
+        public void LoginRespone_ConfigAlreadySent_DoesNotFireTokenRefreshedEvent()
+        {
+            Car c = new Car(0, "", "", 0, "", DateTime.Now, "", "", "", "", "", "5YJ3E7EA3LF700000", "", null, false);
+
+            var telemetry = new TelemetryParser(c);
+            telemetry.databaseCalls = false;
+
+            var testWebHelper = new TestWebHelper(c);
+            c.webhelper = testWebHelper;
+
+            bool tokenRefreshedEventFired = false;
+            telemetry.handleTokenRefreshed += (sender, e) => { tokenRefreshedEventFired = true; };
+
+            string json = @"{ ""Teslalogger"": ""ConfigAlreadySent"", ""Config"": ""paid3"" }";
+
+            telemetry.handleMessageAsync(json).Wait();
+
+            Assert.IsFalse(tokenRefreshedEventFired, "handleTokenRefreshed event should NOT be fired on ConfigAlreadySent!");
+            Assert.IsFalse(testWebHelper.getTokenCalled, "GetToken() should not be called on ConfigAlreadySent!");
+            Assert.AreEqual(null, c.CurrentJSON.FatalError);
+        }
+
+        [TestMethod]
+        public void LoginRespone_MaxConfigs_SetsFatalErrorForMatchingVin()
+        {
+            Car c = new Car(0, "", "", 0, "", DateTime.Now, "", "", "", "", "", "5YJ3E7EA3LFXXXXXX", "", null, false);
+
+            var telemetry = new TelemetryParser(c);
+            telemetry.databaseCalls = false;
+
+            var testWebHelper = new TestWebHelper(c);
+            c.webhelper = testWebHelper;
+
+            string json = @"{ ""Teslalogger"": ""LoginRespone"", ""Response"": { ""updated_vehicles"": 0, ""skipped_vehicles"": { ""missing_key"": [], ""unsupported_hardware"": [], ""unsupported_firmware"": [], ""max_configs"": [ ""5YJ3E7EA3LFXXXXXX"" ] } } }";
+
+            telemetry.handleMessageAsync(json).Wait();
+
+            Assert.AreEqual("max_configs", c.CurrentJSON.FatalError);
+            Assert.IsFalse(testWebHelper.getTokenCalled, "GetToken() should not be called for max_configs!");
+        }
+
+        [TestMethod]
+        public void LoginRespone_MaxConfigs_OtherVin_KeepsGenericFatalError()
+        {
+            Car c = new Car(0, "", "", 0, "", DateTime.Now, "", "", "", "", "", "5YJ3E7EA3LFYYYYYY", "", null, false);
+
+            var telemetry = new TelemetryParser(c);
+            telemetry.databaseCalls = false;
+
+            var testWebHelper = new TestWebHelper(c);
+            c.webhelper = testWebHelper;
+
+            string json = @"{ ""Teslalogger"": ""LoginRespone"", ""Response"": { ""updated_vehicles"": 0, ""skipped_vehicles"": { ""max_configs"": [ ""5YJ3E7EA3LFXXXXXX"" ] } } }";
+
+            telemetry.handleMessageAsync(json).Wait();
+
+            Assert.AreEqual("Telemetry Login Error!!! Check Logfile!", c.CurrentJSON.FatalError);
+        }
+
+        [TestMethod]
+        public void InsertAlert_DuplicateAudience_DoesNotThrowDuplicateKey()
+        {
+            // Exceptionless stack 6499faa20e376c000f08274e: a telemetry alert payload whose "audiences"
+            // array contains the same audience twice ("Service" x2) - the second plain insert threw
+            // "Duplicate entry '<alertID>-2' for key 'PRIMARY'" on alert_audiences (PK alertsID+audienceID).
+            RequireAlertSchema();
+
+            Car c = new Car(0, "", "", 0, "", DateTime.Now, "", "", "", "", "", "5YJ3E7EA3LF700000", "", null, false);
+            var telemetry = new TelemetryParser(c);
+
+            string alertName = "UnitTest_DuplicateAudience";
+            ClearUnitTestAlerts(alertName);
+
+            string jsonAlert = "{"
+                + "\"name\": \"" + alertName + "\","
+                + "\"startedAt\": \"" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "\","
+                + "\"audiences\": [\"Customer\", \"Service\", \"Service\", \"Garage\"]"
+                + "}";
+            object ji = Newtonsoft.Json.Linq.JObject.Parse(jsonAlert);
+
+            System.Reflection.MethodInfo insertAlertAsync = typeof(TelemetryParser).GetMethod("InsertAlertAsync",
+                System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+            Assert.IsNotNull(insertAlertAsync, "InsertAlertAsync not found - method renamed?");
+
+            // must not throw: before the fix the second "Service" raised MySqlException 1062 here
+            Task task = (Task)insertAlertAsync.Invoke(telemetry, new object[] { ji, "" });
+            task.Wait();
+
+            // process the same alert again - delete + insert has to stay idempotent
+            task = (Task)insertAlertAsync.Invoke(telemetry, new object[] { ji, "" });
+            task.Wait();
+
+            List<int> audienceIDs = GetUnitTestAlertAudienceIDs(alertName);
+
+            // Customer(1) and Service(2) exactly once, duplicate suppressed,
+            // unknown audience "Garage" must not end up as audienceID -1
+            CollectionAssert.AreEquivalent(new List<int> { 1, 2 }, audienceIDs,
+                "expected exactly Customer(1) and Service(2), got: " + string.Join(",", audienceIDs));
+
+            ClearUnitTestAlerts(alertName);
+        }
+
+        [TestMethod]
+        public void AlertBatch_MalformedAlertDoesNotStopRestOfBatch()
+        {
+            // handleMessageAsync processes the alerts batch: a malformed alert must neither throw out
+            // of handleMessageAsync (kills the receive loop) nor skip the remaining alerts of the batch.
+            RequireAlertSchema();
+
+            Car c = new Car(0, "", "", 0, "", DateTime.Now, "", "", "", "", "", "5YJ3E7EA3LF700000", "", null, false);
+            var telemetry = new TelemetryParser(c);
+
+            string alertName = "UnitTest_AlertBatch";
+            ClearUnitTestAlerts(alertName);
+
+            string msg = "{"
+                + "\"vin\": \"5YJ3E7EA3LF700000\","
+                + "\"createdAt\": \"" + DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ") + "\","
+                + "\"alerts\": ["
+                + "{ \"name\": \"" + alertName + "\", \"startedAt\": \"broken\" }," // malformed: no audiences, bad startedAt
+                + "{ \"name\": \"" + alertName + "\", \"startedAt\": \"" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "\", \"audiences\": [\"Customer\", \"Service\", \"Service\"] }"
+                + "]"
+                + "}";
+
+            // must not throw (InsertAlertAsync is awaited with a per-alert catch since the await fix)
+            telemetry.handleMessageAsync(msg).Wait();
+
+            List<int> audienceIDs = GetUnitTestAlertAudienceIDs(alertName);
+            CollectionAssert.AreEquivalent(new List<int> { 1, 2 }, audienceIDs,
+                "the valid alert after the malformed one must still be stored, got: " + string.Join(",", audienceIDs));
+
+            ClearUnitTestAlerts(alertName);
+        }
+
+        private static void RequireAlertSchema()
+        {
+            try
+            {
+                if (!DBHelper.TableExists("alert_audiences"))
+                {
+                    // fresh test database: create only the alert related tables
+                    typeof(UpdateTeslalogger)
+                        .GetMethod("CheckDBSchema_Alerts", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)
+                        .Invoke(null, null);
+                }
+            }
+            catch (Exception ex)
+            {
+                Assert.Inconclusive("Database not reachable (" + DBHelper.GetDBConnectionstring(true) + "): " + ex.Message);
+            }
+        }
+
+        private static List<int> GetUnitTestAlertAudienceIDs(string alertName)
+        {
+            List<int> audienceIDs = new List<int>();
+            using (MySqlConnection con = new MySqlConnection(DBHelper.DBConnectionstring))
+            {
+                con.Open();
+                using (MySqlCommand cmd = new MySqlCommand(@"select aa.audienceID
+                        from alert_audiences aa
+                        join alerts a on aa.alertsID = a.ID
+                        join alert_names n on a.nameID = n.ID
+                        where n.Name = @name", con))
+                {
+                    cmd.Parameters.AddWithValue("@name", alertName);
+                    using (MySqlDataReader reader = cmd.ExecuteReader())
+                    {
+                        while (reader.Read())
+                            audienceIDs.Add(reader.GetInt32(0));
+                    }
+                }
+            }
+            return audienceIDs;
+        }
+
+        private static void ClearUnitTestAlerts(string alertName)
+        {
+            DBHelper.ExecuteSQLQuery($"delete aa from alert_audiences aa join alerts a on aa.alertsID = a.ID join alert_names n on a.nameID = n.ID where n.Name = '{alertName}'");
+            DBHelper.ExecuteSQLQuery($"delete a from alerts a join alert_names n on a.nameID = n.ID where n.Name = '{alertName}'");
+            DBHelper.ExecuteSQLQuery($"delete from alert_names where Name = '{alertName}'");
+        }
+
         List<string> LoadData(string path)
         {
+            if (!System.IO.File.Exists(path))
+                path = "../" + path;
+
             List<string> data = new List<string>();
             string[] lines = System.IO.File.ReadAllLines(path);
             foreach (string line in lines)
@@ -637,6 +1037,24 @@ namespace UnitTestsTeslalogger
                 }
             }
             return data;
+        }
+    }
+
+    class TestWebHelper : WebHelper
+    {
+        public bool getTokenCalled = false;
+
+        bool failGetToken;
+
+        internal TestWebHelper(Car car, bool failGetToken = false) : base(car)
+        {
+            this.failGetToken = failGetToken;
+        }
+
+        public override string GetToken()
+        {
+            getTokenCalled = true;
+            return failGetToken ? "NULL" : "test_token";
         }
     }
 }

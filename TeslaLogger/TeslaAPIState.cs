@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Threading;
@@ -27,7 +27,7 @@ namespace TeslaLogger
         private readonly Car car;
         private readonly MQTT mqtt;
         private bool dumpJSON;
-        private readonly object TeslaAPIStateLock = new object();
+        private readonly SemaphoreSlim TeslaAPIStateLock = new SemaphoreSlim(1, 1);
 
         internal bool DumpJSON {
             get => dumpJSON;
@@ -61,7 +61,12 @@ namespace TeslaLogger
 
         internal void AddValue(string name, string type, object value, long timestamp, string source)
         {
-            lock (TeslaAPIStateLock)
+            bool runStateChange = false;
+            object oldValueForStateChange = null;
+            long oldTsForStateChange = timestamp;
+
+            TeslaAPIStateLock.Wait();
+            try
             {
                 if (!storage.TryGetValue(name, out Dictionary<Key, object> _))
                 {
@@ -89,8 +94,9 @@ namespace TeslaLogger
                                 )
                             {
                                 storage[name][Key.ValueLastUpdate] = timestamp;
-                                HandleStateChange(name, oldvalue, value, long.Parse(oldTS.ToString(), Tools.ciEnUS), timestamp);
-                                UpdateCurrentJson(name, value);
+                                runStateChange = true; // run state change outside of lock to avoid deadlocks
+                                oldValueForStateChange = oldvalue;
+                                _ = long.TryParse(oldTS.ToString(), Tools.ciEnUS, out oldTsForStateChange);
                             }
                         }
                     }
@@ -112,6 +118,23 @@ namespace TeslaLogger
                 }
                 storage[name][Key.Timestamp] = timestamp;
                 storage[name][Key.Source] = source;
+            }
+            finally
+            {
+                TeslaAPIStateLock.Release();
+            }
+
+            if (runStateChange)
+            {
+                try
+                {
+                    HandleStateChange(name, oldValueForStateChange, value, oldTsForStateChange, timestamp);
+                }
+                catch (Exception ex)
+                {
+                    car.CreateExceptionlessClient(ex).Submit();
+                    Tools.DebugLog("Exception", ex);
+                }
             }
         }
 
@@ -202,8 +225,12 @@ namespace TeslaLogger
                     if (car.IsParked() && !car.IsCharging())
                     {
                         Tools.DebugLog($"#{car.CarInDB}: TeslaAPIHandleStateChange {name} {oldvalue} ({oldTS}) -> {newvalue} ({newTS})");
-                        Tools.DebugLog($"TeslaAPIHandleStateChange {name} SendDataToAbetterrouteplannerAsync(utc:{newTS}, soc:{int.Parse(newvalue.ToString(), Tools.ciEnUS)}, speed:0, charging:false, power:0, lat:{car.CurrentJSON.GetLatitude()}, lon:{car.CurrentJSON.GetLongitude()})");
-                        _ = car.webhelper.SendDataToAbetterrouteplannerAsync(newTS, int.Parse(newvalue.ToString(), Tools.ciEnUS), 0, false, 0, car.CurrentJSON.GetLatitude(), car.CurrentJSON.GetLongitude());
+                        if (double.TryParse(newvalue.ToString(), out double batteryLevel) && batteryLevel >= 0 && batteryLevel <= 100)
+                        {
+                            int soc = (int)Math.Round(batteryLevel);
+                            Tools.DebugLog($"TeslaAPIHandleStateChange {name} SendDataToAbetterrouteplannerAsync(utc:{newTS}, soc:{soc}, speed:0, charging:false, power:0, lat:{car.CurrentJSON.GetLatitude()}, lon:{car.CurrentJSON.GetLongitude()})");
+                            _ = car.webhelper.SendDataToAbetterrouteplannerAsync(newTS, soc, 0, false, 0, car.CurrentJSON.GetLatitude(), car.CurrentJSON.GetLongitude());
+                        }
                     }
                     break;
                 default:
@@ -213,7 +240,8 @@ namespace TeslaLogger
 
         public bool GetState(string name, out Dictionary<Key, object> state, int maxage = 0)
         {
-            lock (TeslaAPIStateLock)
+            TeslaAPIStateLock.Wait();
+            try
             {
                 try
                 {
@@ -252,6 +280,10 @@ namespace TeslaLogger
                     { Key.Source , "undef" }
                 };
             }
+            finally
+            {
+                TeslaAPIStateLock.Release();
+            }
             return false;
         }
 
@@ -267,7 +299,8 @@ namespace TeslaLogger
 
         public bool GetBool(string name, out bool value, int maxage = 0)
         {
-            lock (TeslaAPIStateLock)
+            TeslaAPIStateLock.Wait();
+            try
             {
                 try
                 {
@@ -294,13 +327,18 @@ namespace TeslaLogger
                     Tools.DebugLog("Exception", ex);
                 }
             }
+            finally
+            {
+                TeslaAPIStateLock.Release();
+            }
             value = false;
             return false;
         }
 
         public bool GetInt(string name, out int value, int maxage = 0)
         {
-            lock (TeslaAPIStateLock)
+            TeslaAPIStateLock.Wait();
+            try
             {
                 try
                 {
@@ -329,11 +367,16 @@ namespace TeslaLogger
                 value = int.MinValue;
                 return false;
             }
+            finally
+            {
+                TeslaAPIStateLock.Release();
+            }
         }
 
         public bool GetDouble(string name, out double value, int maxage = 0)
         {
-            lock (TeslaAPIStateLock)
+            TeslaAPIStateLock.Wait();
+            try
             {
                 try
                 {
@@ -360,13 +403,18 @@ namespace TeslaLogger
                     Tools.DebugLog("Exception", ex);
                 }
             }
+            finally
+            {
+                TeslaAPIStateLock.Release();
+            }
             value = double.MinValue;
             return false;
         }
 
         public bool GetString(string name, out string value, int maxage = 0)
         {
-            lock (TeslaAPIStateLock)
+            TeslaAPIStateLock.Wait();
+            try
             {
                 try
                 {
@@ -395,6 +443,10 @@ namespace TeslaLogger
                 }
                 value = string.Empty;
                 return false;
+            }
+            finally
+            {
+                TeslaAPIStateLock.Release();
             }
         }
 
@@ -1314,7 +1366,23 @@ namespace TeslaLogger
                     double pressure = (double)r2["tpms_pressure_"+Prefix];
                     DateTime dtPressure = DBHelper.UnixToDateTime((long)r2["tpms_last_seen_pressure_time_"+Prefix] * 1000);
                     //Tools.DebugLog($"Car{car.CarInDB} TPMS {Prefix}: {pressure} {dtPressure}");
-                    car.DbHelper.InsertTPMS(TireID, pressure, dtPressure);
+                    _ = car.DbHelper.InsertTPMSAsync(TireID, pressure, dtPressure);
+                    switch (TireID)
+                    {
+                        case 1:
+                            car.CurrentJSON.tpms_pressure_fl = pressure;
+                            break;
+                        case 2:
+                            car.CurrentJSON.tpms_pressure_fr = pressure;
+                            break;
+                        case 3:
+                            car.CurrentJSON.tpms_pressure_rl = pressure;
+                            break;
+                        case 4:
+                            car.CurrentJSON.tpms_pressure_rr = pressure;
+                            break;
+                    }
+                    car.CurrentJSON.CreateCurrentJSON();
                 }
             }
             catch (Exception ex)

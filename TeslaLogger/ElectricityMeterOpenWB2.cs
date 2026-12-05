@@ -1,7 +1,8 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Net;
+using System.Net.Http;
 using System.Runtime.Caching;
 using Exceptionless;
 using Newtonsoft.Json;
@@ -24,16 +25,14 @@ namespace TeslaLogger
         internal string mockup_grid;
         internal string mockup_hierarchy;
 
-        Guid guid = Guid.NewGuid(); // defaults to new Guid();
-        static WebClient client;
+       Guid guid = Guid.NewGuid(); // defaults to new Guid();
+        static readonly HttpClient client = new HttpClient(new HttpClientHandler
+        {
+            ServerCertificateCustomValidationCallback = (p1, p2, p3, p4) => true
+        }, true);
 
         public ElectricityMeterOpenWB2(string host, string parameter)
         {
-            if (client == null)
-            {
-                client = new WebClient();
-            }
-
             this.host = host;
             this.parameter = parameter;
 
@@ -103,7 +102,7 @@ namespace TeslaLogger
                 else
                 {
                     //real data
-                    lastJSON = client.DownloadString(url);
+                    lastJSON = client.GetStringAsync(url).GetAwaiter().GetResult();
                 }
 
                 dynamic jsonResult = JsonConvert.DeserializeObject(lastJSON);
@@ -162,15 +161,15 @@ namespace TeslaLogger
                     //get grid meter id via hierarchy:
                     h = GetCurrentData("openWB/counter/get/hierarchy");
 
-                    if (String.IsNullOrEmpty(h))
-                        return double.NaN;
+                   if (String.IsNullOrEmpty(h))
+                        return null;
 
                     JArray jsonArray = JArray.Parse(h);
                     JToken firstCounter = jsonArray
                         .FirstOrDefault(item => (string)item["type"] == "counter");
 
                     if (string.IsNullOrEmpty(firstCounter["id"].ToString()))
-                        return double.NaN;
+                        return null;
 
                     gridmeterid = firstCounter["id"].ToString();
                 }
@@ -178,7 +177,7 @@ namespace TeslaLogger
                 j = GetCurrentData("openWB/counter/" + gridmeterid + "/get/imported");
                 
                 if (String.IsNullOrEmpty(j))
-                    return double.NaN;
+                    return null;
 
                 if (double.TryParse(j, out double value))
                 {
@@ -186,7 +185,7 @@ namespace TeslaLogger
                 }
                 else
                 {
-                    return double.NaN;
+                    return null;
                 }
 
             }
@@ -210,8 +209,8 @@ namespace TeslaLogger
                     //no charge point id provided, get first charge point id via hierarchy:
                     h = GetCurrentData("openWB/counter/get/hierarchy");
 
-                    if (String.IsNullOrEmpty(h))
-                        return double.NaN;
+                  if (String.IsNullOrEmpty(h))
+                        return null;
 
                     JToken cpEntry = JArray.Parse(h)
                         .Cast<JObject>()
@@ -220,7 +219,7 @@ namespace TeslaLogger
 
                     if (cpEntry == null)
                     {
-                        return double.NaN;
+                        return null;
                     }
 
                     chargepointid = cpEntry["id"].ToString();
@@ -229,7 +228,7 @@ namespace TeslaLogger
                 j = GetCurrentData("openWB/chargepoint/" + chargepointid + "/get/imported");
 
                 if (String.IsNullOrEmpty(j))
-                    return double.NaN;
+                    return null;
 
                 if (double.TryParse(j, out double value))
                 {
@@ -237,7 +236,7 @@ namespace TeslaLogger
                 }
                 else
                 {
-                    return double.NaN;
+                    return null;
                 }
 
             }
@@ -247,7 +246,7 @@ namespace TeslaLogger
                 Logfile.ExceptionWriter(ex, j);
             }
 
-            return double.NaN;
+            return null;
         }
 
         public override bool? IsCharging()

@@ -1,4 +1,4 @@
-﻿using Newtonsoft.Json;
+using Newtonsoft.Json;
 using System;
 using System.Collections.Generic;
 using System.Net.WebSockets;
@@ -24,8 +24,9 @@ namespace TeslaLogger
         ClientWebSocket ws = null;
         Random r = new Random();
 
-        readonly string clientInstanceId = $"{Environment.MachineName}:{Environment.ProcessId}:{Guid.NewGuid():N}";
+readonly string clientInstanceId = $"{Environment.MachineName}:{Environment.ProcessId}:{Guid.NewGuid():N}";
         bool connect;
+        bool relogin;
 
         void Log(string message)
         {
@@ -36,10 +37,11 @@ namespace TeslaLogger
         {
             this.car = car;
             if (car == null)
-                return;
+return;
 
             parser = new TelemetryParser(car);
             parser.InitFromDB();
+            parser.handleTokenRefreshed += (sender, e) => Relogin();
 
             Log($"Telemetry instance id: {clientInstanceId}");
 
@@ -65,6 +67,20 @@ namespace TeslaLogger
             }
         }
 
+        public override void StopConnection()
+        {
+            try
+            {
+                Log("Telemetry Server stop connection!");
+                connect = false;
+                cts.Cancel();
+            }
+            catch (Exception ex)
+            {
+                car.Log("Telemetry StopConnection " + ex.Message);
+            }
+        }
+
         public override void StartConnection()
         {
             try
@@ -82,6 +98,14 @@ namespace TeslaLogger
             }
         }
 
+        public void Relogin()
+        {
+            Log("Relogin after token refresh");
+            relogin = true;
+            cts.Cancel();
+            cts = new CancellationTokenSource();
+        }
+
         private void Run()
         {
             while (true)
@@ -94,20 +118,40 @@ namespace TeslaLogger
                     ConnectToServer();
 
                     if (ws == null)
-                        continue;
+continue;
 
                     Login();
 
                     while (ws.State == WebSocketState.Open)
                     {
                         Thread.Sleep(100);
+
+                        if (relogin)
+                        {
+                            Log("Reconnect to Telemetry Server with new token");
+                            relogin = false;
+                            break;
+                        }
+
                         ReceiveAsync(ws).Wait();
                     }
-                }
+}
+
                 catch (Exception ex)
                 {
+                    if (relogin)
+                    {
+                        relogin = false;
+                        Log("Reconnect to Telemetry Server with new token");
+                        continue;
+                    }
+
                     if (!connect && ex.InnerException is TaskCanceledException)
                         System.Diagnostics.Debug.WriteLine("Telemetry Cancel OK");
+                    else if (IsRemoteCloseWithoutHandshake(ex, out string message))
+                    {
+                        Log(message);
+                    }
                     else if (ex.InnerException?.InnerException is System.Net.Sockets.SocketException se)
                     {
                         Log(se.Message);
@@ -128,6 +172,23 @@ namespace TeslaLogger
                     Thread.Sleep(s);
                 }
             }
+        }
+
+        private static bool IsRemoteCloseWithoutHandshake(Exception ex, out string message)
+        {
+            message = null;
+
+            var websocketException = ex as WebSocketException
+                ?? ex.InnerException as WebSocketException
+                ?? ex.InnerException?.InnerException as WebSocketException;
+
+            if (websocketException?.Message?.IndexOf("without completing the close handshake", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                message = websocketException.Message;
+                return true;
+            }
+
+            return false;
         }
 
         private void DisposeSocket()
@@ -200,7 +261,7 @@ namespace TeslaLogger
             try
             {
                 var cws = new ClientWebSocket();
-                Task tc = cws.ConnectAsync(new Uri(ApplicationSettings.Default.TelemetryServerURL), cts.Token);
+                Task tc = cws.ConnectAsync(new Uri(TelemetrySettings.TelemetryServerURL), cts.Token);
                 tc.Wait();
 
                 ws = cws;
@@ -228,7 +289,12 @@ namespace TeslaLogger
 
         private void Login()
         {
-            
+            if (car.webhelper != null && car.webhelper.nextTeslaTokenFromRefreshToken < DateTime.UtcNow)
+            {
+                Log("Token expiring soon, refreshing before Telemetry Server login");
+                car.webhelper.UpdateTeslaTokenFromRefreshToken();
+            }
+
             string configname = "";
             if (car.FleetAPI)
                 configname = "paid";
@@ -245,7 +311,7 @@ namespace TeslaLogger
                     { "vin", vin},
                     { "token", car.TaskerHash},
                     { "FW", fw},
-                    { "accesstoken", car.Tesla_Token},
+                    { "accesstoken", car.Tesla_Token}, 
                     { "regionurl", car.webhelper.apiaddress},
                     { "config", configname},
                     { "version", Assembly.GetExecutingAssembly().GetName().Version.ToString() },

@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -171,7 +171,7 @@ namespace TeslaLogger
         public bool MIC { get => mIC; set => mIC = value; }
         public bool MIG { get => mIG; set => mIG = value; }
         public string Motor { get => motor; set => motor = value; }
-        public static object InitCredentialsLock { get => initCredentialsLock; set => initCredentialsLock = value; }
+        public static object InitCredentialsLock { get => initCredentialsLock; }
         public double Sumkm { get => sumkm; set => sumkm = value; }
         internal string Access_type
         {
@@ -220,8 +220,8 @@ namespace TeslaLogger
         private string motor = "";
         internal bool waitForMFACode;
         internal bool waitForRecaptcha;
-        private static object initCredentialsLock = new object();
-        private static object _syncRoot = new object();
+        private static readonly SemaphoreSlim initCredentialsLock = new SemaphoreSlim(1, 1);
+        private static readonly SemaphoreSlim _syncRoot = new SemaphoreSlim(1, 1);
         internal bool FleetAPI;
         internal string FleetApiAddress = "";
         public string _access_type;
@@ -236,17 +236,17 @@ namespace TeslaLogger
 
         public Car(int CarInDB, string TeslaName, string TeslaPasswort, int CarInAccount, string TeslaToken, DateTime TeslaTokenExpire, string ModelName, string cartype, string carspecialtype, string cartrimbadging, string displayname, string vin, string TaskerHash, double? WhTR, bool fleetAPI, TeslaState currentState = TeslaState.Start, string wheel_type = "")
         {
-            lock (_syncRoot)
+            _syncRoot.Wait();
+            try
             {
-                try
-                {
+                    // CarInDB must be set before FromKVS(), it is the key into jsonStringHolder
+                    this.CarInDB = CarInDB;
                     CurrentJSON = new CurrentJSON(this);
                     CurrentJSON.FromKVS();
                     teslaAPIState = new TeslaAPIState(this);
                     this.TeslaName = TeslaName;
                     this.TeslaPasswort = TeslaPasswort;
                     this.CarInAccount = CarInAccount;
-                    this.CarInDB = CarInDB;
                     this.Tesla_Token = StringCipher.Decrypt(TeslaToken);
                     this.Tesla_Token_Expire = TeslaTokenExpire;
                     this.ModelName = ModelName;
@@ -308,13 +308,16 @@ namespace TeslaLogger
 
                         VIN2DBCarID.Add(vin, CarInDB);
                     }
-                }
-                catch (Exception ex)
-                {
-                    SendException2Exceptionless(ex);
+            }
+            catch (Exception ex)
+            {
+                SendException2Exceptionless(ex);
 
-                    ExceptionDispatchInfo.Capture(ex).Throw();
-                }
+                ExceptionDispatchInfo.Capture(ex).Throw();
+            }
+            finally
+            {
+                _syncRoot.Release();
             }
         }
 
@@ -329,19 +332,26 @@ namespace TeslaLogger
 
         protected async Task LoopAsync()
         {
+            bool initCredentialsLockTaken = false;
             try
             {
                 CurrentJSON.current_odometer = DbHelper.GetLatestOdometer();
                 CurrentJSON.CreateCurrentJSON();
 
                 if (ApplicationSettings.Default.InitCredentialsLock)
-                    Monitor.Enter(InitCredentialsLock);
+                {
+                    await initCredentialsLock.WaitAsync(cts.Token);
+                    initCredentialsLockTaken = true;
+                }
 
                 try
                 {
                     CheckNewCredentials();
 
                     await InitStage3Async();
+
+                    if (!run)
+                        return;
 
                     if (ApplicationSettings.Default.UseTelemetryServer)
                     {
@@ -350,7 +360,9 @@ namespace TeslaLogger
                             bool supportedByFleetTelemetry = SupportedByFleetTelemetry();
                             if (supportedByFleetTelemetry)
                             {
-                                telemetry = TelemetryConnection.Instance(this);
+                                if (telemetry == null)
+                                    telemetry = TelemetryConnection.Instance(this);
+
                                 telemetryParser = telemetry?.parser;
                                 /*
 
@@ -383,8 +395,8 @@ namespace TeslaLogger
                 }
                 finally
                 {
-                    if (ApplicationSettings.Default.InitCredentialsLock)
-                        Monitor.Exit(InitCredentialsLock);
+                    if (initCredentialsLockTaken)
+                        initCredentialsLock.Release();
                 }
 
                 _ = Task.Factory.StartNew(() =>
@@ -476,12 +488,15 @@ namespace TeslaLogger
             }
             finally
             {
+                telemetry?.StopConnection();
                 Log("*** Exit Loop !!!");
             }
         }
 
         internal virtual bool SupportedByFleetTelemetry()
         {
+            return true;
+            /*
             string vindecoder = Tools.VINDecoder(vin, out int y, out string carType, out _, out _, out _, out _, out _).ToString();
             if (y >= 2021) // all cars from 2021 are supported
                 return true;
@@ -492,6 +507,7 @@ namespace TeslaLogger
             }
 
             return true;
+            */
         }
 
         private async Task InitStage3Async()
@@ -515,6 +531,7 @@ namespace TeslaLogger
                 if (webhelper.Tesla_token == "NULL")
                 {
                     ExitCarThread("Tesla_token == NULL");
+                    return;
                 }
 
                 LogToken();
@@ -522,6 +539,7 @@ namespace TeslaLogger
                 if (DBHelper.DBConnectionstring.Length == 0)
                 {
                     ExitCarThread("DBHelper.DBConnectionstring.Length == 0");
+                    return;
                 }
 
                 if (!DbHelper.GetRegion())
@@ -533,12 +551,19 @@ namespace TeslaLogger
                 if (webhelper.GetVehicles() == "NULL")
                 {
                     ExitCarThread("wh.GetVehicles() == NULL");
+                    return;
                 }
 
                 DbHelper.GetEconomy_Wh_km(webhelper);
-                lock (WebHelper.isOnlineLock)
+                string online;
+                await WebHelper.isOnlineLock.WaitAsync();
+                try
                 {
-                    string online = webhelper.IsOnlineAsync().Result;
+                    online = await webhelper.IsOnlineAsync();
+                }
+                finally
+                {
+                    WebHelper.isOnlineLock.Release();
                 }
                 Log("Streamingtoken: " + Tools.ObfuscateString(webhelper.Tesla_Streamingtoken));
 
@@ -620,6 +645,7 @@ namespace TeslaLogger
             if (VIN2DBCarID.ContainsKey(vin))
                 VIN2DBCarID.Remove(vin);
 
+            telemetry?.StopConnection();
             cts.Cancel();
         }
 
@@ -789,9 +815,14 @@ namespace TeslaLogger
         private async Task HandleState_SleepAsync()
         {
             string res = "";
-            lock (WebHelper.isOnlineLock)
+            await WebHelper.isOnlineLock.WaitAsync();
+            try
             {
-                res = webhelper.IsOnlineAsync().Result;
+                res = await webhelper.IsOnlineAsync();
+            }
+            finally
+            {
+                WebHelper.isOnlineLock.Release();
             }
 
             if (res == "online")
@@ -965,9 +996,14 @@ namespace TeslaLogger
                         // Log("API not suspended!");
                         await Task.Delay(1000, cts.Token);
                         string res = "";
-                        lock (WebHelper.isOnlineLock)
+                        await WebHelper.isOnlineLock.WaitAsync();
+                        try
                         {
-                            res = webhelper.IsOnlineAsync().Result;
+                            res = await webhelper.IsOnlineAsync();
+                        }
+                        finally
+                        {
+                            WebHelper.isOnlineLock.Release();
                         }
                         if (res == "asleep")
                         {
@@ -1258,9 +1294,14 @@ namespace TeslaLogger
             }
 
             string res = "";
-            lock (WebHelper.isOnlineLock)
+            await WebHelper.isOnlineLock.WaitAsync();
+            try
             {
-                res = webhelper.IsOnlineAsync().Result;
+                res = await webhelper.IsOnlineAsync();
+            }
+            finally
+            {
+                WebHelper.isOnlineLock.Release();
             }
 
             lastCarUsed = DateTime.Now;
@@ -1297,9 +1338,14 @@ namespace TeslaLogger
 
                     string res2 = "";
 
-                    lock (WebHelper.isOnlineLock)
+                    await WebHelper.isOnlineLock.WaitAsync();
+                    try
                     {
-                        res2 = webhelper.IsOnlineAsync().Result;
+                        res2 = await webhelper.IsOnlineAsync();
+                    }
+                    finally
+                    {
+                        WebHelper.isOnlineLock.Release();
                     }
 
                     if (res2 != "offline")
@@ -2280,3 +2326,4 @@ id = @carid", con))
         }
     }   
 }
+

@@ -1,4 +1,4 @@
-﻿using Exceptionless;
+using Exceptionless;
 using MySql.Data.MySqlClient;
 using Newtonsoft.Json;
 using System;
@@ -42,19 +42,20 @@ namespace TeslaLogger
         {
             if (!string.IsNullOrEmpty(_DBConnectionstring))
             {
-                return _DBConnectionstring;
+                return obfuscate ? GetConnectionDescription(_DBConnectionstring) : _DBConnectionstring;
             }
-            string DBConnectionstring = "";
-            if (string.IsNullOrEmpty(ApplicationSettings.Default.DBConnectionstring))
+            string DBConnectionstring = Environment.GetEnvironmentVariable("DBConnectionstring");
+            if (string.IsNullOrWhiteSpace(DBConnectionstring))
+            {
+                DBConnectionstring = ApplicationSettings.Default.DBConnectionstring;
+            }
+
+            if (string.IsNullOrEmpty(DBConnectionstring))
             {
                 if (Tools.IsDocker())
                     DBConnectionstring = "Server=database;Database=teslalogger;Uid=root;Password=teslalogger;CharSet=utf8mb4;";
                 else
                     DBConnectionstring = "Server=127.0.0.1;Database=teslalogger;Uid=root;Password=teslalogger;CharSet=utf8mb4;";
-            }
-            else
-            {
-                DBConnectionstring = ApplicationSettings.Default.DBConnectionstring;
             }
 
             if (DBConnectionstring.ToLower(Tools.ciEnUS).Contains("charset="))
@@ -87,18 +88,16 @@ namespace TeslaLogger
             Database = dBConnectionStringBuilder["database"].ToString();
             User = dBConnectionStringBuilder["uid"].ToString();
             Password = dBConnectionStringBuilder["password"].ToString();
-            if (obfuscate && DBConnectionstring.ToLower(Tools.ciEnUS).Contains("password="))
-            {
-                Match m = Regex.Match(DBConnectionstring.ToLower(Tools.ciEnUS), "password=(.+?);");
-                if (m.Success && m.Groups.Count == 2 && m.Groups[1].Captures.Count == 1)
-                {
-                    return DBConnectionstring.ToLower(Tools.ciEnUS).Replace(string.Concat("password=", m.Groups[1].Captures[0].ToString()), string.Concat("password=", Tools.ObfuscateString(m.Groups[1].Captures[0].ToString())));
-                }
-            }
             _DBConnectionstring = DBConnectionstring;
-            return _DBConnectionstring;
+            return obfuscate ? GetConnectionDescription(_DBConnectionstring) : _DBConnectionstring;
         }
 
+        private static string GetConnectionDescription(string connectionString)
+        {
+            var builder = new MySqlConnectionStringBuilder(connectionString);
+            // Only log connection metadata; omit passwords and other sensitive options.
+            return $"Server={builder.Server};Port={builder.Port};Database={builder.Database};Uid={builder.UserID};Password=***;CharSet={builder.CharacterSet};";
+        }
         internal DBHelper(Car car)
         {
             this.car = car;
@@ -180,7 +179,7 @@ WHERE
 
             using (MySqlConnection con = new MySqlConnection(DBConnectionstring))
             {
-                con.Open();
+                await con.OpenAsync();
 
                 using (MySqlCommand cmd1 = new MySqlCommand(@"
 SELECT
@@ -1523,7 +1522,7 @@ WHERE
             return tuple;
         }
 
-        internal void InsertTPMS(int TireId, double pressure, DateTime dtFL)
+        internal async Task InsertTPMSAsync(int TireId, double pressure, DateTime dtFL)
         {
             try
             {
@@ -1536,14 +1535,14 @@ WHERE
 
                 using (MySqlConnection con = new MySqlConnection(DBConnectionstring))
                 {
-                    con.Open();
+                    await con.OpenAsync();
                     using (MySqlCommand cmd = new MySqlCommand(@"insert TPMS (CarID, Datum, TireID, Pressure) values (@CarID, @Datum, @TireID, @Pressure)", con))
                     {
                         cmd.Parameters.AddWithValue("@CarID", car.CarInDB);
                         cmd.Parameters.AddWithValue("@Datum", dtFL);
                         cmd.Parameters.AddWithValue("@TireID", TireId);
                         cmd.Parameters.AddWithValue("@Pressure", pressure);
-                        cmd.ExecuteNonQuery();
+                        await cmd.ExecuteNonQueryAsync();
                     }
                 }
             }
@@ -1893,23 +1892,25 @@ HAVING
                 }
                 // calculate chargingstate.charge_energy_added from endchargingid - startchargingid
                 // this will also recalculate charge price
-                _ = RecalculateChargeEnergyAdded(openChargingState);
+_ = RecalculateChargeEnergyAdded(openChargingState);
 
                 // get tesla invoice for supercharger
                 if (ChargingStateLocationIsSuC(openChargingState))
                 {
                     _ = Task.Factory.StartNew(() =>
                     {
-                        Thread.Sleep(600000 + random.Next(1000, 5000)); // sleep 10+rand minutes so that the invoice is ready
-                        if (GetChargingHistoryV2Service.LoadLatest(car))
+                        // The invoice is usually not available when the session ends. It can take
+                        // minutes up to a few hours until Tesla has generated it, therefore retry
+                        // until the invoice file for this charging state exists (#1752).
+                        for (int retry = 0; retry < 12; retry++)
                         {
-                            if (GetChargingHistoryV2Service.SyncAll(car) == 0)
+                            Thread.Sleep(600000 + random.Next(1000, 5000)); // sleep 10+rand minutes so that the invoice is ready
+                            if (GetChargingHistoryV2Service.LoadLatest(car))
                             {
-                                // invoice not ready yet
-                                Thread.Sleep(3600000 + random.Next(1000, 5000)); // sleep 60+rand minutes so that the invoice is ready
-                                if (GetChargingHistoryV2Service.LoadLatest(car))
+                                _ = GetChargingHistoryV2Service.SyncAll(car);
+                                if (GetChargingHistoryV2Service.InvoiceForChargingStateExists(car, openChargingState))
                                 {
-                                    _ = GetChargingHistoryV2Service.SyncAll(car);
+                                    break;
                                 }
                             }
                         }
@@ -1991,22 +1992,33 @@ HAVING
                 using (MySqlConnection con = new MySqlConnection(DBConnectionstring))
                 {
                     con.Open();
-                    using (MySqlCommand cmd = new MySqlCommand(@"
+using (MySqlCommand cmd = new MySqlCommand(@"
 SELECT
-  fast_charger_brand,
-  fast_charger_type
+  chargingstate.fast_charger_brand,
+  chargingstate.fast_charger_type,
+  pos.address
 FROM
   chargingstate
+LEFT JOIN pos ON chargingstate.pos = pos.id
 WHERE
-  CarID = @CarID
-  AND id = @referenceID", con))
+  chargingstate.CarID = @CarID
+  AND chargingstate.id = @referenceID", con))
                     {
                         cmd.Parameters.AddWithValue("@CarID", car.CarInDB);
                         cmd.Parameters.AddWithValue("@referenceID", ChargingStateID);
                         MySqlDataReader dr = SQLTracer.TraceDR(cmd);
-                        if (dr.Read() && dr[0] != DBNull.Value && dr[1] != DBNull.Value)
+                        if (dr.Read())
                         {
-                            if (dr[0].ToString().Equals("Tesla", StringComparison.Ordinal) && (dr[1].ToString().Equals("Tesla", StringComparison.Ordinal) || dr[1].ToString().Equals("Combo", StringComparison.Ordinal)))
+                            // fast_charger_brand/fast_charger_type are empty for Fleet API users (#1752)
+                            bool isSuC = dr[0] != DBNull.Value && dr[1] != DBNull.Value
+                                && dr[0].ToString().Equals("Tesla", StringComparison.Ordinal)
+                                && (dr[1].ToString().Equals("Tesla", StringComparison.Ordinal) || dr[1].ToString().Equals("Combo", StringComparison.Ordinal));
+                            // fallback: Supercharger geofence address, prefix is set in Geofence.cs (#1752)
+                            if (!isSuC && dr[2] != DBNull.Value)
+                            {
+                                isSuC = dr[2].ToString().IndexOf("Supercharger", StringComparison.OrdinalIgnoreCase) >= 0;
+                            }
+                            if (isSuC)
                             {
                                 Tools.DebugLog("ChargingStateLocationIsSuC: true");
                                 return true;
@@ -5406,12 +5418,12 @@ LIMIT 1", con))
             {
                 con.Open();
                 using (MySqlCommand cmd = new MySqlCommand($@"
-SELECT
-    *
-FROM
-    information_schema.tables
-WHERE
-    table_name = '{table}'", con))
+                    SELECT
+                        *
+                    FROM
+                        information_schema.tables
+                    WHERE
+                        table_name = '{table}'", con))
                 {
                     MySqlDataReader dr = SQLTracer.TraceDR(cmd);
                     if (dr.Read())
@@ -6714,6 +6726,7 @@ FROM
             int newid = GetNextAvailableCarID();
             using (MySqlConnection con = new MySqlConnection(DBHelper.DBConnectionstring))
             {
+                con.Open();
                 using (var cmd2 = new MySqlCommand("insert cars (id, tesla_name, tesla_password, tesla_carid, display_name, freesuc, tesla_token, refresh_token, vin, fleetAPI) values (@id, @tesla_name, @tesla_password, @tesla_carid, @display_name, @freesuc,  @tesla_token, @refresh_token, @vin, @fleetAPI)", con))
                 {
                     cmd2.Parameters.AddWithValue("@id", newid);
@@ -7113,7 +7126,12 @@ FROM
     pos", con))
                         {
                             cmd.CommandTimeout = 6000;
-                            maxPosID = (int)SQLTracer.TraceSc(cmd);
+                            // on a fresh installation the pos table is empty and MAX(id) is NULL
+                            object maxid = SQLTracer.TraceSc(cmd);
+                            if (maxid != null && maxid != DBNull.Value)
+                            {
+                                maxPosID = Convert.ToInt32(maxid);
+                            }
                         }
                     }
                 }
@@ -7557,3 +7575,4 @@ ORDER BY startdate", con))
         }
     }
 }
+

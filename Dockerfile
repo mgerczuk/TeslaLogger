@@ -11,6 +11,7 @@ RUN mkdir -p /etc/lucidapi
 RUN mkdir -p /etc/teslalogger
 RUN mkdir -p /etc/teslalogger/sqlschema
 RUN mkdir -p /etc/teslalogger/git/TeslaLogger/Grafana
+RUN mkdir -p /etc/teslalogger/git/TeslaLogger/GrafanaDashboards13
 RUN mkdir -p /etc/teslalogger/git/TeslaLogger/GrafanaConfig
 RUN mkdir -p /etc/teslalogger/git/TeslaLogger/GrafanaPlugins
 
@@ -21,6 +22,7 @@ COPY TeslaLogger/sqlschema.sql /etc/teslalogger/sqlschema
 COPY --chmod=777 --exclude=TeslaLogger/bin/Release --exclude=TeslaLogger/bin/Debug TeslaLogger/bin /etc/teslalogger/
 COPY --chmod=777 publish /etc/teslalogger
 COPY TeslaLogger/Grafana /etc/teslalogger/git/TeslaLogger/Grafana
+COPY TeslaLogger/GrafanaDashboards13 /etc/teslalogger/git/TeslaLogger/GrafanaDashboards13
 COPY TeslaLogger/GrafanaConfig /etc/teslalogger/git/TeslaLogger/GrafanaConfig
 COPY TeslaLogger/GrafanaPlugins /etc/teslalogger/git/TeslaLogger/GrafanaPlugins
 

@@ -1,5 +1,6 @@
-﻿using Exceptionless;
+using Exceptionless;
 using System;
+using System.Collections.Generic;
 using System.Data;
 using System.IO;
 using System.Net;
@@ -31,6 +32,7 @@ namespace TeslaLogger
         }
 
         private static WebServer webServer;
+        private static McpServer mcpServer;
         private static bool OVMSStarted; // defaults to false;
 
         private static void Main(string[] _)
@@ -58,6 +60,8 @@ namespace TeslaLogger
 
                 InitDebugLogging();
 
+                TelemetrySettings.LogOverrides();
+
                 InitStage1();
 
                 InitCheckDocker();
@@ -67,6 +71,8 @@ namespace TeslaLogger
                 InitConnectToDB();
 
                 InitWebserver();
+
+                InitMcpServer();
 
                 InitOpenTopoDataService();
 
@@ -365,6 +371,20 @@ namespace TeslaLogger
             }
         }
 
+        private static void InitMcpServer()
+        {
+            try
+            {
+                mcpServer = new McpServer();
+                mcpServer.Start();
+            }
+            catch (Exception ex)
+            {
+                ex.ToExceptionless().FirstCarUserID().Submit();
+                Logfile.Log("MCP Server init error: " + ex.ToString());
+            }
+        }
+
         private static void InitTLStats()
         {
             try
@@ -440,12 +460,54 @@ namespace TeslaLogger
             SuspendAPIMinutes = Tools.GetSettingsInt("SuspendAPIMinutes", ApplicationSettings.Default.SuspendAPIMinutes);
 
             Logfile.Log("Current Culture: " + Thread.CurrentThread.CurrentCulture.ToString());
-            Logfile.Log("Mono Runtime: " + Tools.GetMonoRuntimeVersion());
+            
+            if (!Tools.IsDockerNET8())
+                Logfile.Log("Mono Runtime: " + Tools.GetMonoRuntimeVersion());
+
             ExceptionlessClient.Default.Configuration.DefaultData.Add("MonoRuntime", Tools.GetMonoRuntimeVersion());
             ExceptionlessClient.Default.Configuration.DefaultData.Add("OS", Tools.GetOsRelease());
 
-            Logfile.Log("Grafana Version: " + Tools.GetGrafanaVersion());
-            ExceptionlessClient.Default.Configuration.DefaultData.Add("GrafanaVersion", Tools.GetGrafanaVersion());
+            string grafanaVersion = Tools.GetGrafanaVersion();
+            Logfile.Log("Grafana Version: " + grafanaVersion);
+            ExceptionlessClient.Default.Configuration.DefaultData.Add("GrafanaVersion", grafanaVersion);
+
+            if (grafanaVersion == "?" || grafanaVersion == "NRF" || grafanaVersion == "CF")
+            {
+                // Grafana can take up to ~10 minutes to start (especially after an update on slow
+                // hardware like a Raspberry Pi), so fetch the real version in the background
+                // and update the Exceptionless data
+                Thread threadGrafanaVersion = new Thread(() =>
+                {
+                    for (int i = 1; i <= 40; i++)
+                    {
+                        Thread.Sleep(30000);
+                        string version = Tools.GetGrafanaVersion();
+                        if (version != "?" && version != "NRF" && version != "CF")
+                        {
+                            Logfile.Log("Grafana Version: " + version);
+                            ExceptionlessClient.Default.Configuration.DefaultData["GrafanaVersion"] = version;
+
+                            // send the wakeup file so the server gets a data point with the correct version
+                            foreach (Car car in new List<Car>(Car.Allcars))
+                            {
+                                try
+                                {
+                                    car.webhelper.TaskerWakeupfile(true);
+                                }
+                                catch (Exception ex)
+                                {
+                                    Logfile.Log("TaskerWakeupfile after Grafana version: " + ex.Message);
+                                }
+                            }
+                            return;
+                        }
+                    }
+                })
+                {
+                    Name = "GrafanaVersionThread"
+                };
+                threadGrafanaVersion.Start();
+            }
 
             Logfile.Log("OS Version: " + Tools.GetOsVersion());
             ExceptionlessClient.Default.Configuration.DefaultData.Add("OSVersion", Tools.GetOsVersion());
@@ -462,7 +524,7 @@ namespace TeslaLogger
                 }
             } catch (Exception) { }
 
-            Logfile.Log("DBConnectionstring: " + DBHelper.GetDBConnectionstring(true));
+            Logfile.Log("DBConnectionstring: " + DBHelper.GetDBConnectionstring(true) + " (source: " + (!string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("DBConnectionstring")) ? "environment" : !string.IsNullOrEmpty(ApplicationSettings.Default.DBConnectionstring) ? "configuration" : "default") + ")");
 
             Logfile.Log("KeepOnlineMinAfterUsage: " + KeepOnlineMinAfterUsage);
             Logfile.Log("SuspendAPIMinutes: " + SuspendAPIMinutes);
@@ -511,22 +573,6 @@ namespace TeslaLogger
             }
             catch (Exception)
             { }
-            try
-            {
-                if (File.Exists("BRANCH"))
-                {
-                    var branch = File.ReadAllText("BRANCH").Trim();
-                    Logfile.Log($"YOU ARE USING BRANCH: " + branch);
-
-                    ExceptionlessClient.Default.Configuration.DefaultData.Add("Branch", branch);
-                    ExceptionlessClient.Default.CreateLog("Program", "BRANCH: " + branch, Exceptionless.Logging.LogLevel.Warn).FirstCarUserID().Submit(); ;
-                }
-            }
-            catch (Exception ex)
-            {
-                Logfile.Log(ex.ToString());
-                ex.ToExceptionless().FirstCarUserID().Submit();
-            }
 
             Logfile.Log("OS: " + Tools.GetOsRelease());
         }
@@ -636,6 +682,34 @@ namespace TeslaLogger
                     {
                         Directory.CreateDirectory("/etc/teslalogger/Exception");
                         UpdateTeslalogger.Chmod("/etc/teslalogger/Exception", 777);
+                    }
+
+                    try
+                    {
+                        string watchtowerImage = Tools.GetDockerContainerImage("teslalogger-watchtower");
+                        if (!string.IsNullOrEmpty(watchtowerImage))
+                        {
+                            Logfile.Log("Watchtower Image: " + watchtowerImage);
+                            WebHelper.watchtower = watchtowerImage;
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        Logfile.Log("Cannot get Watchtower image from Docker: " + ex.Message);
+                    }
+
+                    switch (Tools.DockerComposeIsLatest())
+                    {
+                        case true:
+                            Logfile.Log("Docker compose file: UP-TO-DATE (version " + Tools.DockerComposeVersion() + ")");
+                            break;
+                        case false:
+                            int? composeVersion = Tools.DockerComposeVersion();
+                            Logfile.Log("Docker compose file: OUTDATED (version " + (composeVersion != null ? composeVersion.ToString() : "not set") + ", expected " + Tools.LATEST_COMPOSE_VERSION + ")");
+                            break;
+                        default:
+                            Logfile.Log("Docker compose file: unknown");
+                            break;
                     }
                 }
                 else
@@ -825,3 +899,4 @@ namespace TeslaLogger
         }
     }
 }
+

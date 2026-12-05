@@ -10,7 +10,9 @@ using SRTM;
 using System.Web;
 
 using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
 using System.Data;
+using System.Linq;
 using System.Security.Cryptography;
 
 namespace UnitTestsTeslalogger
@@ -506,6 +508,28 @@ namespace UnitTestsTeslalogger
         }
 
         [TestMethod]
+        public void Car_M3_SRPlus_LFP_2022()
+        {
+            Car c = new Car(0, "", "", 0, "", DateTime.Now, "", "", "", "", "", "", "", null, false);
+            WebHelper wh = c.webhelper;
+
+            MemoryCache.Default.Remove("GetAvgMaxRage_0");
+            MemoryCache.Default.Add("GetAvgMaxRage_0", 430, DateTime.Now.AddMinutes(1));
+            wh.car.Vin = "LRW3E7FR2NCxxxxxx";
+            wh.car.CarType = "model3";
+            wh.car.CarSpecialType = "base";
+            wh.car.DBWhTR = 138;
+            wh.car.TrimBadging = "50";
+            wh.UpdateEfficiency();
+
+            Assert.AreEqual("M3 SR+ LFP 2021", wh.car.ModelName);
+            Assert.AreEqual(0.138, wh.car.WhTR);
+
+            bool supportedByFleetTelemetry = c.SupportedByFleetTelemetry();
+            Assert.IsTrue(supportedByFleetTelemetry);
+        }
+
+        [TestMethod]
         public void Car_M3_SRPlus_LFP_2021_without_charging()
         {
             Car c = new Car(0, "", "", 0, "", DateTime.Now, "", "", "", "", "", "", "", null, false);
@@ -545,6 +569,28 @@ namespace UnitTestsTeslalogger
 
             Assert.AreEqual("M3 SR+ 2021", wh.car.ModelName);
             Assert.AreEqual(0.126, wh.car.WhTR);
+
+            bool supportedByFleetTelemetry = c.SupportedByFleetTelemetry();
+            Assert.IsTrue(supportedByFleetTelemetry);
+        }
+
+        [TestMethod]
+        public void Car_M3_LR_2021()
+        {
+            Car c = new Car(0, "", "", 0, "", DateTime.Now, "", "", "", "", "", "", "", null, false);
+            WebHelper wh = c.webhelper;
+
+            MemoryCache.Default.Remove("GetAvgMaxRage_0");
+            MemoryCache.Default.Add("GetAvgMaxRage_0", 531, DateTime.Now.AddMinutes(1));
+            wh.car.Vin = "LRW3E7EK2PCXXXXXX";
+            wh.car.CarType = ""; // sometimes empty !!!
+            wh.car.CarSpecialType = "base";
+            wh.car.TrimBadging = "74d";
+            wh.car.DBWhTR = 0.126;
+            wh.UpdateEfficiency();
+
+            Assert.AreEqual("M3 LR FL", wh.car.ModelName);
+            Assert.AreEqual(0.139, wh.car.WhTR);
 
             bool supportedByFleetTelemetry = c.SupportedByFleetTelemetry();
             Assert.IsTrue(supportedByFleetTelemetry);
@@ -935,6 +981,73 @@ namespace UnitTestsTeslalogger
             bool supportedByFleetTelemetry = c.SupportedByFleetTelemetry();
             Assert.IsTrue(supportedByFleetTelemetry);
         }
+
+        [TestMethod]
+        public void Car_Y_LR_AWD_MIG_2022()
+        {
+            string[] VINSs = {
+                "XP7YGCEK9PB",
+                "XP7YGCEK1PB" };
+
+            foreach (string vin in VINSs)
+            {
+                Car c = new Car(0, "", "", 0, "", DateTime.Now, "", "", "", "", "", "", "", null, false);
+                WebHelper wh = c.webhelper;
+
+                MemoryCache.Default.Remove("GetAvgMaxRage_0");
+                MemoryCache.Default.Add("GetAvgMaxRage_0", 520, DateTime.Now.AddMinutes(1));
+                wh.car.Vin = vin + "XXXXXX";
+                wh.car.CarType = "modely";
+                wh.car.CarSpecialType = "base";
+                wh.car.DBWhTR = 0.148;
+                wh.car.TrimBadging = "74d";
+                wh.UpdateEfficiency();
+
+                Assert.AreEqual("Y LR AWD (MIG)", wh.car.ModelName);
+                Assert.AreEqual(0.148, wh.car.WhTR);
+
+                bool supportedByFleetTelemetry = c.SupportedByFleetTelemetry();
+                Assert.IsTrue(supportedByFleetTelemetry);
+            }
+        }
+
+        [TestMethod]
+        public void Car_Y_LR_AWD_MIG_2026()
+        {
+            string[] VINSs = {
+                "XP7YGCEK0TB",
+                "XP7YGCEK1TB",
+                "XP7YGCEK2TB",
+                "XP7YGCEK3TB",
+                "XP7YGCEK4TB",
+                "XP7YGCEK5TB",
+                "XP7YGCEK7TB",
+                "XP7YGCEK8TB",
+                "XP7YGCEK9TB",
+                "XP7YGCEKXTB" };
+
+            foreach (string vin in VINSs)
+            {
+                Car c = new Car(0, "", "", 0, "", DateTime.Now, "", "", "", "", "", "", "", null, false);
+                WebHelper wh = c.webhelper;
+
+                MemoryCache.Default.Remove("GetAvgMaxRage_0");
+                MemoryCache.Default.Add("GetAvgMaxRage_0", 560, DateTime.Now.AddMinutes(1));
+                wh.car.Vin = vin + "XXXXXX";
+                wh.car.CarType = "modely";
+                wh.car.CarSpecialType = "base";
+                wh.car.DBWhTR = 0.148;
+                wh.car.TrimBadging = "74d";
+                wh.UpdateEfficiency();
+
+                Assert.AreEqual("Y LR AWD (MIG 2026+)", wh.car.ModelName);
+                Assert.AreEqual(0.148, wh.car.WhTR);
+
+                bool supportedByFleetTelemetry = c.SupportedByFleetTelemetry();
+                Assert.IsTrue(supportedByFleetTelemetry);
+            }
+        }
+
         [TestMethod]
         public void Car_Y_SR_MIG_BYD()
         {
@@ -995,6 +1108,32 @@ namespace UnitTestsTeslalogger
 
                 Assert.AreEqual("Y SR (MIG CATL)", wh.car.ModelName);
                 Assert.AreEqual(0.142, wh.car.WhTR);
+
+                bool supportedByFleetTelemetry = c.SupportedByFleetTelemetry();
+                Assert.IsTrue(supportedByFleetTelemetry);
+            }
+        }
+        [TestMethod]
+        public void Car_Y_SR_CATL_64()
+        {
+            string[] VINSs = { "XP7YGCFR0TB" };
+
+            foreach (string vin in VINSs)
+            {
+                Car c = new Car(0, "", "", 0, "", DateTime.Now, "", "", "", "", "", "", "", null, false);
+                WebHelper wh = c.webhelper;
+
+                MemoryCache.Default.Remove("GetAvgMaxRage_0");
+                MemoryCache.Default.Add("GetAvgMaxRage_0", 453, DateTime.Now.AddMinutes(1));
+                wh.car.Vin = vin + "XXXXXX";
+                wh.car.CarType = "modely";
+                wh.car.CarSpecialType = "base";
+                wh.car.DBWhTR = 0.141;
+                wh.car.TrimBadging = "50";
+                wh.UpdateEfficiency();
+
+                Assert.AreEqual("Y SR (MIG CATL 2026+)", wh.car.ModelName);
+                Assert.AreEqual(0.141, wh.car.WhTR);
 
                 bool supportedByFleetTelemetry = c.SupportedByFleetTelemetry();
                 Assert.IsTrue(supportedByFleetTelemetry);
@@ -1092,6 +1231,25 @@ namespace UnitTestsTeslalogger
         }
 
         [TestMethod]
+        public void Car_Lucid_Gravity_GT()
+        {
+            Car c = new Car(0, "", "", 0, "", DateTime.Now, "", "", "", "", "", "", "", null, false);
+            WebHelper wh = c.webhelper;
+
+            MemoryCache.Default.Remove("GetAvgMaxRage_0");
+            MemoryCache.Default.Add("GetAvgMaxRage_0", 650, DateTime.Now.AddMinutes(1));
+            wh.car.Vin = "7UUG1GHL9TAXXXXXX";
+            wh.car.CarType = "LUCID";
+            wh.car.CarSpecialType = "Gravity";
+            wh.car.DBWhTR = 134;
+            wh.car.TrimBadging = "GRAND TOURING";
+            wh.UpdateEfficiency();
+
+            Assert.AreEqual("Lucid Gravity GRAND TOURING", wh.car.ModelName);
+            Assert.AreEqual(0.134, wh.car.WhTR);
+        }
+
+        [TestMethod]
         public void Car_Lucid_Air_pure_2025()
         {
             Car c = new Car(0, "", "", 0, "", DateTime.Now, "", "", "", "", "", "", "", null, false);
@@ -1167,10 +1325,45 @@ namespace UnitTestsTeslalogger
             Assert.IsFalse(UpdateTeslalogger.UpdateNeeded("1.0.0.1", "1.0.0.0", Tools.UpdateType.none));
         }
 
+        private static string GetDashboardPath(string folder, string file)
+        {
+            string path = GetDashboardPathIfExists(folder, file);
+            if (path == null)
+                throw new System.IO.FileNotFoundException("Dashboard not found: " + folder + "/" + file);
+            return path;
+        }
+
+        private static string GetDashboardPathIfExists(string folder, string file)
+        {
+            // works from both bin\Debug (legacy) and bin\Debug\net8.0 (net8) output directories
+            string dir = AppContext.BaseDirectory;
+            for (int i = 0; i < 6 && dir != null; i++)
+            {
+                string candidate = System.IO.Path.Combine(dir, "TeslaLogger", folder, file);
+                if (System.IO.File.Exists(candidate))
+                    return candidate;
+                dir = System.IO.Path.GetDirectoryName(dir);
+            }
+            return null;
+        }
+
+        private static string GetLanguageFilePath(string language)
+        {
+            string dir = AppContext.BaseDirectory;
+            for (int i = 0; i < 6 && dir != null; i++)
+            {
+                string candidate = System.IO.Path.Combine(dir, "TeslaLogger", "bin", "language-" + language + ".txt");
+                if (System.IO.File.Exists(candidate))
+                    return candidate;
+                dir = System.IO.Path.GetDirectoryName(dir);
+            }
+            throw new System.IO.FileNotFoundException("Language file not found: language-" + language + ".txt");
+        }
+
         [TestMethod]
         public void ParseDashboard()
         {
-            string dashboard = System.IO.File.ReadAllText("../../../TeslaLogger/Grafana/Verbrauch.json");
+            string dashboard = System.IO.File.ReadAllText(GetDashboardPath("Grafana", "Verbrauch.json"));
             string title, uid, link;
             UpdateTeslalogger.GrafanaGetTitleAndLink(dashboard, "http://raspberry:3000/", out title, out uid, out link);
             Assert.AreEqual("Verbrauch", title);
@@ -1181,24 +1374,190 @@ namespace UnitTestsTeslalogger
         [TestMethod]
         public void UpdateDefaultCar()
         {
-            string dashboard = System.IO.File.ReadAllText("../../../TeslaLogger/Grafana/Verbrauch.json");
+            string dashboard = System.IO.File.ReadAllText(GetDashboardPath("Grafana", "Verbrauch.json"));
             dashboard = UpdateTeslalogger.UpdateDefaultCar(dashboard, "BATmobil", "2", "Fahrzeug");
 
             Assert.IsTrue(dashboard.Contains("\"text\": \"BATmobil\","));
             Assert.IsTrue(dashboard.Contains("\"label\": \"Fahrzeug\","));
 
 
-            dashboard = System.IO.File.ReadAllText("../../../TeslaLogger/Grafana/Trip.json");
+            dashboard = System.IO.File.ReadAllText(GetDashboardPath("Grafana", "Trip.json"));
             dashboard = UpdateTeslalogger.UpdateDefaultCar(dashboard, "BATmobil", "2", "Fahrzeug");
 
             Assert.IsTrue(dashboard.Contains("\"text\": \"BATmobil\","));
             Assert.IsTrue(dashboard.Contains("\"label\": \"Fahrzeug\","));
+
+            // new dashboards (Grafana 13) already have a value set
+            dashboard = System.IO.File.ReadAllText(GetDashboardPath("GrafanaDashboards13", "Verbrauch.json"));
+            dashboard = UpdateTeslalogger.UpdateDefaultCar(dashboard, "BATmobil", "2", "Fahrzeug");
+
+            Assert.IsTrue(dashboard.Contains("\"text\": \"BATmobil\","));
+            Assert.IsFalse(dashboard.Contains("\"text\": \"Tessi\""));
+            Assert.IsTrue(dashboard.Contains("\"label\": \"Fahrzeug\","));
+
+            // multi select variable with array values
+            dashboard = System.IO.File.ReadAllText(GetDashboardPath("GrafanaDashboards13", "Visited.json"));
+            dashboard = UpdateTeslalogger.UpdateDefaultCar(dashboard, "BATmobil", "2", "Fahrzeug");
+
+            JToken car = GetCarVariable(dashboard);
+            Assert.IsNotNull(car);
+            Assert.AreEqual("BATmobil", ((JArray)car["current"]["text"])[0].Value<string>());
+            Assert.AreEqual("2", ((JArray)car["current"]["value"])[0].Value<string>());
+
+            // includeAll variable keeps "All" as default (no single car selected)
+            string allCars = System.IO.File.ReadAllText(GetDashboardPath("GrafanaDashboards13", "Trip Top Destinations.json"));
+            Assert.AreEqual(allCars, UpdateTeslalogger.UpdateDefaultCar(allCars, "BATmobil", "2", "Fahrzeug"));
+
+            // dashboard without a car variable stays untouched
+            string noCar = System.IO.File.ReadAllText(GetDashboardPath("GrafanaDashboards13", "km Stand.json"));
+            Assert.AreEqual(noCar, UpdateTeslalogger.UpdateDefaultCar(noCar, "BATmobil", "2", "Fahrzeug"));
+        }
+
+        [TestMethod]
+        public void SpeedAndTemperatureDashboard()
+        {
+            string dashboard = System.IO.File.ReadAllText(GetDashboardPath("GrafanaDashboards13", "Speed and Temperature.json"));
+
+            // datasource uid is exchanged for the Raspberry Pi installation
+            dashboard = UpdateTeslalogger.UpdateDatasourceUID(dashboard, "000000001");
+            Assert.IsTrue(dashboard.Contains("\"uid\": \"000000001\""));
+            Assert.IsFalse(dashboard.Contains("PC0C98BF192F75B00"));
+
+            // default car and translated car label
+            dashboard = UpdateTeslalogger.UpdateDefaultCar(dashboard, "BATmobil", "2", "Fahrzeug");
+            Assert.IsTrue(dashboard.Contains("\"text\": \"BATmobil\""));
+            Assert.IsTrue(dashboard.Contains("\"label\": \"Fahrzeug\""));
+
+            // still valid JSON with title and uid for the admin panel dashboard links
+            string title, uid, link;
+            UpdateTeslalogger.GrafanaGetTitleAndLink(dashboard, "http://raspberry:3000/", out title, out uid, out link);
+            Assert.AreEqual("Geschwindigkeit und Temperatur", title);
+            Assert.AreEqual("SpeedTemp22", uid);
+
+            // the old Speed Consumption dashboard was replaced by this one and must not be
+            // shipped for Grafana 13 any more (UpdateGrafana deletes it on existing installs)
+            Assert.IsNull(GetDashboardPathIfExists("GrafanaDashboards13", "Speed Consumption.json"),
+                "GrafanaDashboards13/Speed Consumption.json must be deleted, it is replaced by Speed and Temperature.json");
+        }
+
+        [TestMethod]
+        public void SpeedAndTemperatureDashboardTranslations()
+        {
+            // the dashboard source text is German and gets translated for language != de,
+            // every key used by the "Speed and Temperature.json" branch of UpdateGrafana
+            // must exist in every language file
+            string[] keys = {
+                "Verbrauchsdaten",
+                "Rohdaten aller Panels: Verbrauch pro Geschwindigkeits- und Temperaturintervall, geschätzte Reichweite und Anteil der gefahrenen Strecke.",
+                "Geschwindigkeits- und Temperaturstatistik",
+                "Verbrauch bei Geschwindigkeit und Temperatur [kWh/100km]",
+                "Verbrauch bei Geschwindigkeit und Temperatur [kWh/100mi]",
+                "Reichweite bei Geschwindigkeit und Temperatur [km]",
+                "Reichweite bei Geschwindigkeit und Temperatur [mi]",
+                "Reichweite basierend auf der aus den letzten Ladevorgängen geschätzten Batteriekapazität.",
+                "Anteil der gefahrenen Strecke bei Geschwindigkeit und Temperatur [%]",
+                "Verbrauch bei Temperatur",
+                "Reichweite bei Temperatur",
+                "Statistik zur gefahrenen Strecke",
+                "Anteil der gefahrenen Strecke bei Temperatur",
+                "Anteil der gefahrenen Strecke bei Geschwindigkeit",
+                "Weitere Statistiken",
+                "Verbrauch von Kurz- und Langstrecken bei Temperatur",
+                "Kurzstrecke (1-10 km)",
+                "Kurzstrecke (1-10 mi)",
+                "Langstrecke (> 20 km)",
+                "Langstrecke (> 20 mi)",
+                "Verbrauch und Temperatur nach Datum",
+                "Temperatur",
+                "Verwendete Datenpunkte",
+                "Mindest-Samples",
+                "Geschwindigkeitsschritt",
+                "Temperaturschritt",
+                "Geschw./Temp."
+            };
+
+            string dashboard = System.IO.File.ReadAllText(GetDashboardPath("GrafanaDashboards13", "Speed and Temperature.json"));
+
+            // every key is actually present in the dashboard (as a quoted JSON/SQL string).
+            // mi variants are generated by the mile branch of UpdateGrafana, they are
+            // covered by the unit conversion anchors below instead.
+            foreach (string key in keys)
+            {
+                if (key.Contains("mi]") || key.Contains("(1-10 mi)") || key.Contains("(> 20 mi)"))
+                    continue;
+                Assert.IsTrue(dashboard.Contains("\"" + key + "\"") || dashboard.Contains("'" + key + "'"),
+                    "key is not used in the dashboard: " + key);
+            }
+
+            // every key has a translation in every language file
+            string[] languages = { "cn", "da", "de", "en", "es", "fr", "it", "nl", "no", "pl", "pt", "ru", "sv", "ta", "tr" };
+            foreach (string language in languages)
+            {
+                string content = System.IO.File.ReadAllText(GetLanguageFilePath(language));
+                foreach (string key in keys)
+                    Assert.IsTrue(content.Contains("\r\n" + key + "=") || content.StartsWith(key + "="),
+                        language + ": key is missing in language-" + language + ".txt: " + key);
+            }
+
+            // the English replacement produces valid JSON again.
+            // the dictionary is read from TeslaLogger/bin directly: GetLanguageDictionary
+            // resolves its path relative to the app's bin\Debug\net8.0 output, which does
+            // not exist for the unit test host process.
+            Dictionary<string, string> dictLanguage = new Dictionary<string, string>();
+            foreach (string line in System.IO.File.ReadAllLines(GetLanguageFilePath("en")))
+            {
+                if (line.Length == 0 || line.StartsWith("#", StringComparison.Ordinal) || !line.Contains("="))
+                    continue;
+                int pos = line.IndexOf('=');
+                string key = line.Substring(0, pos).Trim();
+                string value = line.Substring(pos + 1);
+                if (value.StartsWith("\"", StringComparison.Ordinal) && value.EndsWith("\"", StringComparison.Ordinal))
+                    value = value.Substring(1, value.Length - 2);
+                value = value.Replace("\"_QQ_\"", "\"");
+                if (!dictLanguage.ContainsKey(key) && value.Trim().Length > 0)
+                    dictLanguage.Add(key, value);
+            }
+            Assert.IsTrue(dictLanguage.ContainsKey("Geschwindigkeit und Temperatur"), "en dictionary does not contain the dashboard title");
+            string translated = UpdateTeslalogger.ReplaceTitleTag(dashboard, "Geschwindigkeit und Temperatur", dictLanguage);
+            translated = UpdateTeslalogger.ReplaceValuesTags(translated, dictLanguage);
+            translated = UpdateTeslalogger.ReplaceLanguageTags(translated, keys, dictLanguage, true);
+            Assert.IsTrue(translated.Contains("\"title\": \"Speed and Temperature\""));
+            Assert.IsTrue(translated.Contains("Short trips (1-10 km)"));
+            JObject.Parse(translated); // must still be valid JSON
+
+            // unit conversion anchors of the fahrenheit and mile branches (UpdateGrafana)
+            // must exist unchanged in the dashboard file
+            string[] anchors = {
+                "AVG(p.outside_temp/($temperature_step*1.0))",
+                "ROUND(outside_temp_avg/($temperature_step*1.0))",
+                "AVG(outside_temp_avg) AS temperature",
+                "\"unit\": \"celsius\"",
+                "CASE WHEN p.speed >= 75 THEN (p.power/1.35962)*(ROUND(p.speed/($speed_step*1.0))*$speed_step/p.speed) ELSE p.power/1.35962 END AS power",
+                "ROUND(p.speed/($speed_step*1.0))*$speed_step AS speed",
+                "km_diff BETWEEN 1 AND 10",
+                "km_diff > 20",
+                "velocitykmh",
+                "lengthkm",
+                "axisSoftMax\": 30",
+                "Temperatur [km]",
+                "[kWh/100km]",
+                "\"min\": -25",
+                "\"max\": 35"
+            };
+            foreach (string anchor in anchors)
+                Assert.IsTrue(dashboard.Contains(anchor), "unit conversion anchor missing in dashboard: " + anchor);
+        }
+
+        private static JToken GetCarVariable(string dashboard)
+        {
+            JArray list = (JArray)JObject.Parse(dashboard).SelectToken("templating.list");
+            return list.FirstOrDefault((JToken t) => t["name"]?.Value<string>() == "Car");
         }
 
         [TestMethod]
         public void UpdateDatasource()
         {
-            var dashboard = System.IO.File.ReadAllText("../../../TeslaLogger/Grafana/Trip.json");
+            var dashboard = System.IO.File.ReadAllText(GetDashboardPath("Grafana", "Trip.json"));
             dashboard = UpdateTeslalogger.UpdateDatasourceUID(dashboard, "000000001");
 
             Assert.IsTrue(dashboard.Contains("\"uid\": \"000000001\""));

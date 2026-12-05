@@ -1,3 +1,59 @@
+
+# Version 1.64.1
+- New Dashboard: Speed and Temperature inspired by: [tero-jarvinen](https://github.com/tero-jarvinen/teslamate-speed-temperature)
+
+# Version 1.64.0
+- Update: every update step is now reported to teslalogger.de, crashes between "start" and "download" show up as an error with the phase that failed
+- Update: fixed crash in CleanupBackupFolder when the backup folder is empty but less than 1 GB is free (prevented updates and DB migrations)
+- Update: no more exception on docker when copying grafana sample.yaml (grafana runs in its own container there)
+- New UI for the whole admin panel
+- Lucid: preconditioning and battery heater support (new icons in the dashboard)
+- Maps: Leaflet updated to 1.9.4, fixed OpenStreetMap "403 Referer required" tile error, scroll wheel zoom is enabled again
+- Docker: database and telemetry settings can be configured with environment variables
+- Refresh the fleet telemetry config automatically if online telemetry is stale
+- Show a fatal error in the admin panel if Tesla rejects the telemetry config (max_configs)
+- NearbySuC: use the new service link, guest availability is not available anymore
+- BF: Fahrenheit conversion in Trip.json
+- BF: Degradation dashboard panels were missing
+- BF: recover from refused MQTT connections (prevented 100% CPU load)
+- BF: switch from Owners API to Fleet API
+
+# Version 1.63.24
+- Please update docker-compose.yml: [LINK](https://github.com/bassmaster187/TeslaLogger/blob/master/docker_setup.md#docker-update--upgrade)
+- Watchtower cleanup: remove old images after update
+- Grafana doesn't forget settings of starred dashboards anymore (and other settings as well). Grafana.db is now persistend if you update docker-compose.yml
+
+# Version 1.63.23
+- Use PHP 8.5.12 to fix security issues. (PHP2SHELL vulnerability)
+- Use Debian Trixie
+
+# Version 1.63.22.3
+- BF: MQTT commands (teslalogger/command/...) were ignored after a reconnect to the MQTT broker, because the subscription was not restored (reconnect uses cleanSession=true)
+- MQTT: the command response is now published to teslalogger/command/<VIN>/<command>/result, so home-automation setups can verify the command (e.q. vehicle unavailable)
+
+# Version 1.63.22.2
+- Grafana 13.2.4 (Security Update)
+
+# Version 1.63.22
+- Grafana 13 update 
+- Trackmap Panel (React update for Grafana 13 compatibility) now with Ionity & EnBW icons
+- Journey, Charging, Consumption dashboards with Ionity/EnBW icons too
+- New go-E Wallbox support
+- MCP Server send live data to AI clients like Claude Desktop. More info: [LINK](https://teslalogger.de/docs/extras/mcp-server)
+
+# Version 1.63.20.4
+- Model S/X up to model year 2021 with MCU2 are now also supported by the official Fleet API.
+
+# Version 1.63.15
+- MCP Server: get_tripsummary and get_chargesummary for a given time range. This is especially useful for AI clients to get a quick summary of the last trip or charging session without the need to parse all the data points.
+- BF: Restore backup
+
+# Version 1.63.14 with AI Client Support!
+- AI clients like Claude Desktop can connect to TeslaLogger's MCP server. This opens up a wide range of new possibilities. More info: [LINK](https://teslalogger.de/docs/extras/mcp-server)
+- Support Lucid Gravity
+- Docker image contains now OVMS (Open Vehicle Monitoring System) client. If you have a car supported by OVMS, you can start logging it with TeslaLogger. More info: [LINK](https://github.com/bassmaster187/OVMSLogger#ovmslogger-beta)
+- Modernize code for .NET 8
+
 # Version 1.63.11
 - BF: Cleanup Backup folder on Raspberry
 - Settings: Bar / PSI
@@ -22,7 +78,7 @@
 - EVCC: fix for changed JSON shema since version 0.207
 
 # Version 1.63.7
-- Info about deprecated Docker. Please update to new Teslalogger Image: [LINK](https://github.com/bassmaster187/TeslaLogger/blob/master/docs/en/upgrade-to-net8-docker.md)
+- Info about deprecated Docker. Please update to new Teslalogger Image: [LINK](https://github.com/bassmaster187/TeslaLogger/blob/master/docs/en/installation/upgrade-to-net8-docker.md)
 
 # Version 1.63.2
 - faster logging (positions every 10 seconds)
@@ -197,7 +253,7 @@
 - Bugfix in upgrade zu Debian Buster
 
 # Version 1.54.24
-- Update Grafana to 10.0.1 Note: Grafana 10.0.1 is not compatible with old Raspberry PI3 OS. You have to update it [manually](https://github.com/bassmaster187/TeslaLogger/blob/master/docs/en/os_upgrade.md) 
+- Update Grafana to 10.0.1 Note: Grafana 10.0.1 is not compatible with old Raspberry PI3 OS. You have to update it [manually](https://github.com/bassmaster187/TeslaLogger/blob/master/docs/en/installation/os_upgrade.md) 
 
 # Version 1.54.22
 - Restore chargingstate from backup [Docs](https://github.com/bassmaster187/TeslaLogger/blob/master/docs/en/faq.md#grafana-dashboard-charging-history--ladehistorie-has-wrong-entries-for-total-costs)

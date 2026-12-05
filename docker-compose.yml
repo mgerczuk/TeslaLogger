@@ -26,9 +26,12 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock
     depends_on:
       - mariadb
+    env_file:
+      - .env
     environment:
       - TZ=${TZ:-Europe/Berlin}
       - TESLALOGGER_LOGFILE=/tmp/teslalogger.log
+      - COMPOSE_VERSION=1
     ports:
       - ${TESLALOGGER_PORT:-5010}:5000
     #labels:
@@ -51,7 +54,7 @@ services:
     volumes:
       - ${APPDATA_PATH:-./volumes}/db/init:/docker-entrypoint-initdb.d
       - ${APPDATA_PATH:-./volumes}/db/data:/var/lib/mysql
-     #ports:
+    #ports:
     #  - 3306:3306      # No need to expose the DB to the public, communication is stack-internal
     #healthcheck:
     #  test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
@@ -62,7 +65,7 @@ services:
     #labels:
       #- com.centurylinklabs.watchtower.enable=${WATCHTOWER_ENABLE:-true}
       #- com.centurylinklabs.watchtower.scope=teslalogger-stack
-
+      
   phpmyadmin:
     image: phpmyadmin
     container_name: phpmyadmin
@@ -81,7 +84,8 @@ services:
     #  dockerfile: Dockerfile-Grafana
     container_name: teslalogger-grafana
     restart: always
-    volumes: 
+    volumes:
+      - teslalogger-net8-grafanadata:/var/lib/grafana/
       - teslalogger-net8-grafanadashboards:/var/lib/grafana/dashboards/
       - teslalogger-net8-grafanaplugins:/var/lib/grafana/plugins/
     environment:
@@ -131,17 +135,6 @@ services:
       
       
   # watchtower updates label "teslalogger-stack" only
-#  watchtower:
-#    image: nickfedor/watchtower:latest
-#    container_name: teslalogger-watchtower
-#    restart: always
-#    volumes:
-#        - /var/run/docker.sock:/var/run/docker.sock
-#    command: --debug --http-api-update --scope teslalogger-stack
-#    environment:
-#      - WATCHTOWER_HTTP_API_TOKEN=${WATCHTOWER_TOKEN}
-#      - WATCHTOWER_LABEL_ENABLE=true
-#      - WATCHTOWER_SCOPE=teslalogger-stack
       
       
 volumes:
@@ -159,5 +152,8 @@ volumes:
       external: true
     teslalogger-net8-grafanaplugins:
       name: teslalogger-net8-grafanaplugins
+      external: true
+    teslalogger-net8-grafanadata:
+      name: teslalogger-net8-grafanadata
       external: true
 

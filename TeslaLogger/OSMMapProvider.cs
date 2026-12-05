@@ -1,4 +1,4 @@
-﻿using Newtonsoft.Json;
+using Newtonsoft.Json;
 using System;
 using System.Collections.Generic;
 using System.Data;
@@ -65,16 +65,30 @@ namespace TeslaLogger
                     Arguments = arguments,
                     UseShellExecute = false,
                     RedirectStandardOutput = true,
+                    RedirectStandardError = true,
                     CreateNoWindow = true
                 }
             })
             {
+                if (Tools.GetOsVersion().Contains("RPI4"))
+                {
+                    process.StartInfo.Environment["LD_PRELOAD"] = "/lib/arm-linux-gnueabihf/libuuid.so.1";
+                }
                 process.Start();
                 while (!process.StandardOutput.EndOfStream)
                 {
                     Logfile.Log(process.StandardOutput.ReadLine());
                 }
+                string stderr = process.StandardError.ReadToEnd();
+                if (!string.IsNullOrEmpty(stderr))
+                {
+                    Logfile.Log("OSMMapGenerator stderr: " + stderr);
+                }
                 process.WaitForExit();
+                if (process.ExitCode != 0)
+                {
+                    Logfile.Log("OSMMapGenerator exited with code " + process.ExitCode);
+                }
             }
             if (File.Exists(tempfile))
             {
@@ -153,16 +167,30 @@ namespace TeslaLogger
                     Arguments = arguments,
                     UseShellExecute = false,
                     RedirectStandardOutput = true,
+                    RedirectStandardError = true,
                     CreateNoWindow = true
                 }
             })
             {
+                if (Tools.GetOsVersion().Contains("RPI4"))
+                {
+                    process.StartInfo.Environment["LD_PRELOAD"] = "/lib/arm-linux-gnueabihf/libuuid.so.1";
+                }
                 process.Start();
                 while (!process.StandardOutput.EndOfStream)
                 {
                     Logfile.Log(process.StandardOutput.ReadLine());
                 }
+                string stderr = process.StandardError.ReadToEnd();
+                if (!string.IsNullOrEmpty(stderr))
+                {
+                    Logfile.Log("OSMMapGenerator stderr: " + stderr);
+                }
                 process.WaitForExit();
+                if (process.ExitCode != 0)
+                {
+                    Logfile.Log("OSMMapGenerator exited with code " + process.ExitCode);
+                }
             }
             if (File.Exists(tempfile))
             {
@@ -213,16 +241,30 @@ namespace TeslaLogger
                     Arguments = arguments,
                     UseShellExecute = false,
                     RedirectStandardOutput = true,
+                    RedirectStandardError = true,
                     CreateNoWindow = true
                 }
             })
             {
+                if (Tools.GetOsVersion().Contains("RPI4"))
+                {
+                    process.StartInfo.Environment["LD_PRELOAD"] = "/lib/arm-linux-gnueabihf/libuuid.so.1";
+                }
                 process.Start();
                 while (!process.StandardOutput.EndOfStream)
                 {
                     Logfile.Log(process.StandardOutput.ReadLine());
                 }
+                string stderr = process.StandardError.ReadToEnd();
+                if (!string.IsNullOrEmpty(stderr))
+                {
+                    Logfile.Log("OSMMapGenerator stderr: " + stderr);
+                }
                 process.WaitForExit();
+                if (process.ExitCode != 0)
+                {
+                    Logfile.Log("OSMMapGenerator exited with code " + process.ExitCode);
+                }
             }
             if (File.Exists(tempfile))
             {
@@ -287,3 +329,4 @@ namespace TeslaLogger
         }
     }
 }
+

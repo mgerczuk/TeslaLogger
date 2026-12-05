@@ -1,4 +1,4 @@
-﻿using Newtonsoft.Json;
+using Newtonsoft.Json;
 using System;
 using System.Collections.Generic;
 using System.Net.WebSockets;
@@ -62,6 +62,20 @@ namespace TeslaLogger
             catch (Exception ex)
             {
                 car.Log("Telemetry CloseConnection " + ex.Message);
+            }
+        }
+
+        public override void StopConnection()
+        {
+            try
+            {
+                Log("Telemetry Server stop connection!");
+                connect = false;
+                cts.Cancel();
+            }
+            catch (Exception ex)
+            {
+                car.Log("Telemetry StopConnection " + ex.Message);
             }
         }
 
@@ -143,7 +157,7 @@ namespace TeslaLogger
             try
             {
                 var zmqsubscriber = new SubscriberSocket();
-                zmqsubscriber.Connect(ApplicationSettings.Default.TelemetryServerURL);
+                zmqsubscriber.Connect(TelemetrySettings.TelemetryServerURL);
                 zmqsubscriber.Subscribe("");
 
                 zmq = zmqsubscriber;

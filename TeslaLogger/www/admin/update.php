@@ -1,7 +1,11 @@
 <?PHP
 	require_once("tools.php");
-
 	unlink("/etc/teslalogger/cmd_updated.txt");
+
+	// persistent marker: survives the reboot so the update reports "manual" (instead of
+	// "automatic") to teslalogger.de - see update_log.php / UpdateTeslalogger.cs
+	file_put_contents("/etc/teslalogger/update_manual.txt", date("d.m.Y H:i:s", time()));
+
 	$dockerfile = "/tmp/teslalogger-DOCKER";
 
 	$time = date("d.m.Y H:i:s", time());

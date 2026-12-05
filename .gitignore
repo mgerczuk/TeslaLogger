@@ -132,3 +132,7 @@ TeslaLogger/delete-REDIRECTDOCKERTOHOST.cmd
 /volumes
 /TLUpdate/.vs
 /UnitTestsTeslalogger/.vs
+/TeslaLogger/bin/Debug/net8.0
+/.playwright-mcp
+/TestResults/PlaywrightScreenshots
+/TeslaLogger/bin/Debug/net8.0

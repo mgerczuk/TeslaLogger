@@ -1,4 +1,4 @@
-﻿using Exceptionless;
+using Exceptionless;
 using Google.Protobuf.WellKnownTypes;
 using MySql.Data.MySqlClient;
 using NetMQ;
@@ -44,7 +44,7 @@ namespace TeslaLogger
         public bool lastFastChargerPresent = false;
 
         public int lastposid = 0;
-        private double lastIdealBatteryRange;
+        internal double lastIdealBatteryRange;
         private double? lastOdometer;
         private double? lastOutsideTemp;
         private double? lastInsideTemp;
@@ -52,6 +52,7 @@ namespace TeslaLogger
         double? latitude = null;
         double? longitude = null;
         double? speed = null;
+        bool reverse = false;
 
         double lastLatitude = 0;
         double lastLongitude = 0;
@@ -65,6 +66,11 @@ namespace TeslaLogger
         public bool databaseCalls = true;
 
         public event EventHandler handleACChargeChange;
+        public event EventHandler handleTokenRefreshed;
+
+        internal int tokenRefreshFailedBackoffMs = 60 * 1000;
+        internal int tokenRefreshFailedBackoffMaxMs = 10 * 60 * 1000;
+        int tokenRefreshFailedRetryCount = 0;
 
         internal TelemetryParser(Car c)
         {
@@ -103,7 +109,7 @@ namespace TeslaLogger
 
         private bool driving;
         private bool _acCharging;
-        private string lastDetailedChargeState;
+        private string lastDetailedChargeState = "";
 
         internal bool dcCharging
         {
@@ -174,7 +180,7 @@ namespace TeslaLogger
         {
             if (!Driving && !acCharging && !dcCharging)
             {
-                if (OnlineTimeout() || lastPackCurrent == 0)
+                if (OnlineTimeout()) 
                     return false;
             }
 
@@ -196,7 +202,12 @@ namespace TeslaLogger
         {
             try
             {
-                dynamic j = JsonConvert.DeserializeObject(resultContent);
+                JsonSerializerSettings serializerSettings = new()
+                {
+                    DateTimeZoneHandling = DateTimeZoneHandling.Local
+                };
+
+                dynamic j = JsonConvert.DeserializeObject(resultContent, serializerSettings);
 
                 if (j.ContainsKey("data"))
                 {
@@ -233,7 +244,22 @@ namespace TeslaLogger
 
                         foreach (dynamic ji in jData)
                         {
-                            InsertAlertAsync(ji, resultContent);
+                            // await, like every other Insert*Async here: before, exceptions were lost as
+                            // unobserved task exceptions (only DB errors reached Exceptionless via
+                            // ExecuteSQLQueryAsync, everything else silently disappeared).
+                            // catch per alert: one broken alert must not skip the rest of the batch
+                            try
+                            {
+                                await InsertAlertAsync(ji, resultContent);
+                            }
+                            catch (Exception ex)
+                            {
+                                // report to Exceptionless so problems stay visible fleet-wide. MySqlExceptions
+                                // are skipped: DBHelper.ExecuteSQLQueryAsync already submitted them, don't double report.
+                                if (!(ex is MySqlException))
+                                    ex.ToExceptionless().FirstCarUserID().AddObject(ji.ToString(), "alert_json").Submit();
+                                Log("InsertAlert failed: " + ex.ToString());
+                            }
                         }
                     }
                 }
@@ -277,597 +303,621 @@ namespace TeslaLogger
 
         private async Task InsertStatesAsync(dynamic j, DateTime d, string resultContent)
         {
-            using (MySqlCommand cmd = new MySqlCommand())
+            foreach (dynamic jj in j)
             {
-                foreach (dynamic jj in j)
+                string key = jj["key"];
+                dynamic value = jj["value"];
+
+                // Skip invalid values early, when it matters
+                if (key != "DestinationName" && value.ContainsKey("invalid") && value["invalid"] == true)
                 {
-                    string key = jj["key"];
-                    dynamic value = jj["value"];
+                    Log($"Invalid value for key: {key}");
+                    continue;
+                }
+                
 
-                    if (key == "SentryMode")
+                if (key == "SentryMode")
+                {
+                    string v = value["stringValue"];
+                    if (v == null)
                     {
-                        string v = value["stringValue"];
+                        v = value["sentryModeStateValue"];
                         if (v == null)
-                        {
-                            v = value["sentryModeStateValue"];
-                            if (v == null)
-                            {
-                                continue;
-                            }
-                        }
-                        if (v.Contains("Armed"))
-                        {
-                            car.webhelper.is_sentry_mode = true;
-                            car.CurrentJSON.current_is_sentry_mode = true;
-                            car.CurrentJSON.CreateCurrentJSON();
-
-                            Log("Insert Location (SentryMode)");
-                            await InsertLastLocationAsync(d, false);
-                        }
-                        else
-                        {
-                            car.webhelper.is_sentry_mode = false;
-                            car.CurrentJSON.current_is_sentry_mode = false;
-                            car.CurrentJSON.CreateCurrentJSON();
-
-                            Log("Insert Location (SentryMode)");
-                            await InsertLastLocationAsync(d, false);
-                        }
-                        car.CurrentJSON.CreateCurrentJSON();
-                    }
-                    else if (key == "PreconditioningEnabled")
-                    {
-                        bool preconditioning = false;
-
-                        string v = value["stringValue"];
-                        if (v == "True")
-                            preconditioning = true;
-
-                        bool v1 = value["booleanValue"];
-                        if (v1)
-                            preconditioning = true;
-
-                        car.CurrentJSON.current_is_preconditioning = preconditioning;
-                        Log("Preconditioning: " + preconditioning);
-                        car.CurrentJSON.CreateCurrentJSON();
-
-                        Log("Insert Location (Preconditioning)");
-                        await InsertLastLocationAsync(d, false);
-                    }
-                    else if (key == "OutsideTemp")
-                    {
-                        string v = value["stringValue"];
-                        if (v == null)
-                        {
-                            v = value["doubleValue"];
-                            if (v == null)
-                            {
-                                continue;
-                            }
-                        }
-                        if (double.TryParse(v, NumberStyles.Any, CultureInfo.InvariantCulture, out double OutsideTemp))
-                        {
-                            lastOutsideTemp = OutsideTemp;
-                            car.CurrentJSON.current_outside_temperature = OutsideTemp;
-                            car.CurrentJSON.CreateCurrentJSON();
-
-                            Log("Insert Location (OutsideTemp)");
-                            await InsertLastLocationAsync(d, false);
-                        }
-                    }
-                    else if (key == "InsideTemp")
-                    {
-                        string v = value["stringValue"];
-                        if (v == null)
-                        {
-                            v = value["doubleValue"];
-                            if (v == null)
-                            {
-                                continue;
-                            }
-                        }
-                        if (double.TryParse(v, NumberStyles.Any, CultureInfo.InvariantCulture, out double InsideTemp))
-                        {
-                            lastInsideTemp = InsideTemp;
-                            car.CurrentJSON.current_inside_temperature = InsideTemp;
-                            car.CurrentJSON.CreateCurrentJSON();
-
-                            Log("Insert Location (InsideTemp)");
-                            await InsertLastLocationAsync(d, false);
-                        }
-                    }
-                    else if (key == "TimeToFullCharge")
-                    {
-                        string v = value["stringValue"];
-                        if (v == null)
-                        {
-                            v = value["doubleValue"];
-                            if (v == null)
-                            {
-                                continue;
-                            }
-                        }
-                        if (double.TryParse(v, NumberStyles.Any, CultureInfo.InvariantCulture, out double TimeToFullCharge))
-                        {
-                            car.CurrentJSON.current_time_to_full_charge = TimeToFullCharge;
-                            car.CurrentJSON.CreateCurrentJSON();
-                        }
-                    }
-                    else if (key == "ChargeLimitSoc")
-                    {
-                        string v = value["stringValue"];
-                        if (v == null)
-                        {
-                            v = value["intValue"];
-                            if (v == null)
-                            {
-                                continue;
-                            }
-                        }
-                        if (double.TryParse(v, NumberStyles.Any, CultureInfo.InvariantCulture, out double ChargeLimitSoc))
-                        {
-                            car.CurrentJSON.charge_limit_soc = (int)ChargeLimitSoc;
-                            car.CurrentJSON.CreateCurrentJSON();
-                        }
-                    }
-                    else if (key == "DestinationName")
-                    {
-                        string v = value["stringValue"];
-
-                        car.CurrentJSON.active_route_destination = v;
-                        car.CurrentJSON.CreateCurrentJSON();
-
-                    }
-                    else if (key == "MinutesToArrival")
-                    {
-                        string v = value["stringValue"];
-                        if (v == null)
-                        {
-                            v = value["doubleValue"];
-                            if (v == null)
-                            {
-                                continue;
-                            }
-                        }
-                        if (double.TryParse(v, NumberStyles.Any, CultureInfo.InvariantCulture, out double MinutesToArrival))
-                        {
-                            car.CurrentJSON.active_route_minutes_to_arrival = (int)MinutesToArrival;
-                            car.CurrentJSON.CreateCurrentJSON();
-                        }
-                    }
-                    else if (key == "MilesToArrival")
-                    {
-                        string v = value["stringValue"];
-                        if (v == null)
-                        {
-                            v = value["doubleValue"];
-                            if (v == null)
-                            {
-                                continue;
-                            }
-                        }
-                        if (double.TryParse(v, NumberStyles.Any, CultureInfo.InvariantCulture, out double MilesToArrival))
-                        {
-                            car.CurrentJSON.active_route_km_to_arrival = (long)(MilesToArrival * 1.609344);
-                            car.CurrentJSON.CreateCurrentJSON();
-                        }
-                    }
-                    else if (key == "ExpectedEnergyPercentAtTripArrival")
-                    {
-                        try
-                        {
-                            int? v = value["intValue"];
-                            car.CurrentJSON.active_route_energy_at_arrival = v;
-                            car.CurrentJSON.CreateCurrentJSON();
-                        }
-                        catch (Exception ex)
-                        {
-                            ex.ToExceptionless().Submit();
-                            Log(ex.ToString());
-                        }
-
-                    }
-                    else if (key == "RouteTrafficMinutesDelay")
-                    {
-                        try
-                        {
-                            double v = value["doubleValue"];
-
-                            car.CurrentJSON.active_route_traffic_minutes_delay = v;
-                            car.CurrentJSON.CreateCurrentJSON();
-                        }
-                        catch (Exception ex)
-                        {
-                            ex.ToExceptionless().Submit();
-                            Log(ex.ToString());
-                        }
-                    }
-                    else if (key == "BatteryHeaterOn")
-                    {
-                        string v = value["stringValue"];
-                        if (v == null)
-                        {
-                            v = value["booleanValue"];
-                            if (v == null)
-                            {
-                                continue;
-                            }
-                        }
-                        v = v.ToLower(CultureInfo.InvariantCulture);
-                        if (bool.TryParse(v, out bool BatteryHeaterOn))
-                        {
-                            car.CurrentJSON.current_battery_heater = BatteryHeaterOn;
-                            Log("BatteryHeaterOn: " + BatteryHeaterOn);
-                            car.CurrentJSON.CreateCurrentJSON();
-                        }
-                    }
-                    else if (key == "DefrostForPreconditioning")
-                    {
-                        string v = value["stringValue"];
-                        if (v == null)
-                        {
-                            v = value["booleanValue"];
-                            if (v == null)
-                            {
-                                continue;
-                            }
-                        }
-                        v = v.ToLower(CultureInfo.InvariantCulture);
-                        if (bool.TryParse(v, out bool preconditioning))
-                        {
-                            car.CurrentJSON.current_is_preconditioning = preconditioning;
-                            Log("Preconditioning: " + preconditioning);
-                            car.CurrentJSON.CreateCurrentJSON();
-                        }
-                    }
-                    else if (key.StartsWith("TpmsPressure"))
-                    {
-                        string suffix = key.Substring(key.Length - 2);
-                        string v = value["stringValue"];
-                        if (v == null)
-                        {
-                            v = value["doubleValue"];
-                            if (v == null)
-                            {
-                                continue;
-                            }
-                        }
-                        if (double.TryParse(v, NumberStyles.Any, CultureInfo.InvariantCulture, out double pressure))
-                        {
-                            pressure = Math.Round(pressure, 2);
-                            
-                            if (databaseCalls)
-                            {
-                                switch (suffix)
-                                {
-                                    case "Fl":
-                                        car.DbHelper.InsertTPMS(1, pressure, d);
-                                        car.CurrentJSON.tpms_pressure_fl = pressure;
-                                        break;
-                                    case "Fr":
-                                        car.DbHelper.InsertTPMS(2, pressure, d);
-                                        car.CurrentJSON.tpms_pressure_fr = pressure;
-                                        break;
-                                    case "Rl":
-                                        car.DbHelper.InsertTPMS(3, pressure, d);
-                                        car.CurrentJSON.tpms_pressure_rl = pressure;
-                                        break;
-                                    case "Rr":
-                                        car.DbHelper.InsertTPMS(4, pressure, d);
-                                        car.CurrentJSON.tpms_pressure_rr = pressure;
-                                        break;
-                                }
-                            }
-                            car.CurrentJSON.CreateCurrentJSON();
-                            car.teslaAPIState.AddValue("tpms_pressure_" + suffix.ToLower(), "double", value, Tools.ToUnixTime(d), "vehicle_state");
-                            
-                        }
-                    }
-                    else if (key == "VehicleName")
-                    {
-                        string v = value["stringValue"];
-                        if (!String.IsNullOrEmpty(v))
-                        {
-                            if (car.DisplayName != v)
-                            {
-                                Log("DisplayName: " + v);
-                                car.DisplayName = v;
-                                car.DbHelper.WriteCarSettings();
-                            }
-                        }
-                    }
-                    else if (key == "Trim")
-                    {
-                        string v = value["stringValue"];
-                        if (!String.IsNullOrEmpty(v))
-                        {
-                            v = v.ToLower();
-                            if (car.TrimBadging != v)
-                            {
-                                Log("Trim: " + v);
-                                car.TrimBadging = v;
-                                car.DbHelper.WriteCarSettings();
-                                car.webhelper.UpdateEfficiency();
-
-                                Log("Car Model Name: " + car.ModelName);
-                            }
-                        }
-                    }
-                    else if (key == "ServiceMode")
-                    {
-                        string v = value["stringValue"];
-                        if (v == null)
-                        {
-                            v = value["booleanValue"];
-                            if (v == null)
-                            {
-                                continue;
-                            }
-                        }
-                        v = v.ToLower(CultureInfo.InvariantCulture);
-                        if (bool.TryParse(v, out bool serviceMode))
-                        {
-                            car.teslaAPIState.AddValue("in_service", "int", serviceMode ? 1 : 0, Tools.ToUnixTime(d), "vehicle_state");
-                        }
-                    }
-                    else if (key == "CarType")
-                    {
-                        string v = value["stringValue"];
-                        if (v == null)
-                        {
-                            v = value["carTypeValue"];
-                            if (v == null)
-                            {
-                                continue;
-                            }
-                        }
-                        if (!String.IsNullOrEmpty(v))
-                        {
-                            v = v.Replace("CarType", "");
-                            v = v.ToLower();
-
-                            if (car.CarType != v)
-                            {
-                                Log("CarType: " + v);
-                                car.CarType = v;
-                                car.CarSpecialType = "base";
-                                car.DbHelper.WriteCarSettings();
-                                car.webhelper.UpdateEfficiency();
-
-                                Log("Car Model Name: " + car.ModelName);
-                            }
-                        }
-                    }
-                    else if (key == "Version")
-                    {
-                        string car_version = value["stringValue"];
-                        if (!String.IsNullOrEmpty(car_version))
-                        {
-                            if (car.CurrentJSON.current_car_version != car_version)
-                            {
-                                Log("Car Version: " + car_version);
-                                car.CurrentJSON.current_car_version = car_version;
-                                car.CurrentJSON.CreateCurrentJSON();
-
-                                car.DbHelper.SetCarVersion(car_version);
-
-                                car.webhelper.TaskerWakeupfile(true);
-                            }
-
-                        }
-                    }
-                    else if (key == "SoftwareUpdateInstallationPercentComplete")
-                    {
-                        string v1 = value["stringValue"];
-                        if (v1 == null)
-                        {
-                            v1 = value["intValue"];
-                            if (v1 == null)
-                            {
-                                continue;
-                            }
-                        }
-                        if (!int.TryParse(v1, NumberStyles.Any, CultureInfo.InvariantCulture, out int swUpdateInstalling))
                         {
                             continue;
                         }
-
-                        if (car.CurrentJSON.software_update_version != "")
-                        {
-
-                            if (swUpdateInstalling == 1)
-                            {
-                                car.teslaAPIState.AddValue("software_update.status", "string", "Available", Tools.ToUnixTime(d), "vehicle_state");
-                            }
-                            if (swUpdateInstalling == 3)
-                            {
-                                car.teslaAPIState.AddValue("software_update.status", "string", "Downloading", Tools.ToUnixTime(d), "vehicle_state");
-                            }
-                            if (swUpdateInstalling > 10)
-                            {
-                                car.teslaAPIState.AddValue("software_update.status", "string", "Installing", Tools.ToUnixTime(d), "vehicle_state");
-                            }
-                        }
-                        else
-                        {
-                            car.teslaAPIState.AddValue("software_update.status", "string", "", Tools.ToUnixTime(d), "vehicle_state");
-                        }
-                            car.CurrentJSON.CreateCurrentJSON();
-
                     }
-                    else if (key == "SoftwareUpdateVersion")
+                    if (v.Contains("Armed"))
                     {
-                        string version = value["stringValue"];
-                        if (!String.IsNullOrEmpty(version) && version != " " && version.Length > 4)
+                        car.webhelper.is_sentry_mode = true;
+                        car.CurrentJSON.current_is_sentry_mode = true;
+                        car.CurrentJSON.CreateCurrentJSON();
+
+                        Log("Insert Location (SentryMode)");
+                        await InsertLastLocationAsync(d, false);
+                    }
+                    else
+                    {
+                        car.webhelper.is_sentry_mode = false;
+                        car.CurrentJSON.current_is_sentry_mode = false;
+                        car.CurrentJSON.CreateCurrentJSON();
+
+                        Log("Insert Location (SentryMode)");
+                        await InsertLastLocationAsync(d, false);
+                    }
+                    car.CurrentJSON.CreateCurrentJSON();
+                }
+                else if (key == "PreconditioningEnabled")
+                {
+                    bool preconditioning = false;
+
+                    string v = value["stringValue"];
+                    if (v == "True")
+                        preconditioning = true;
+
+                    bool v1 = value["booleanValue"];
+                    if (v1)
+                        preconditioning = true;
+
+                    car.CurrentJSON.current_is_preconditioning = preconditioning;
+                    Log("Preconditioning: " + preconditioning);
+                    car.CurrentJSON.CreateCurrentJSON();
+
+                    Log("Insert Location (Preconditioning)");
+                    await InsertLastLocationAsync(d, false);
+                }
+                else if (key == "OutsideTemp")
+                {
+                    string v = value["stringValue"];
+                    if (v == null)
+                    {
+                        v = value["doubleValue"];
+                        if (v == null)
                         {
-                            car.teslaAPIState.AddValue("software_update.version", "string", version, Tools.ToUnixTime(d), "vehicle_state");
+                            continue;
                         }
-                        else
+                    }
+                    if (double.TryParse(v, NumberStyles.Any, CultureInfo.InvariantCulture, out double OutsideTemp))
+                    {
+                        lastOutsideTemp = OutsideTemp;
+                        car.CurrentJSON.current_outside_temperature = OutsideTemp;
+                        car.CurrentJSON.CreateCurrentJSON();
+
+                        Log("Insert Location (OutsideTemp)");
+                        await InsertLastLocationAsync(d, false);
+                    }
+                }
+                else if (key == "InsideTemp")
+                {
+                    string v = value["stringValue"];
+                    if (v == null)
+                    {
+                        v = value["doubleValue"];
+                        if (v == null)
                         {
-                            car.teslaAPIState.AddValue("software_update.version", "string", "", Tools.ToUnixTime(d), "vehicle_state");
+                            continue;
                         }
+                    }
+                    if (double.TryParse(v, NumberStyles.Any, CultureInfo.InvariantCulture, out double InsideTemp))
+                    {
+                        lastInsideTemp = InsideTemp;
+                        car.CurrentJSON.current_inside_temperature = InsideTemp;
+                        car.CurrentJSON.CreateCurrentJSON();
+
+                        Log("Insert Location (InsideTemp)");
+                        await InsertLastLocationAsync(d, false);
+                    }
+                }
+                else if (key == "TimeToFullCharge")
+                {
+                    string v = value["stringValue"];
+                    if (v == null)
+                    {
+                        v = value["doubleValue"];
+                        if (v == null)
+                        {
+                            continue;
+                        }
+                    }
+                    if (double.TryParse(v, NumberStyles.Any, CultureInfo.InvariantCulture, out double TimeToFullCharge))
+                    {
+                        car.CurrentJSON.current_time_to_full_charge = TimeToFullCharge;
                         car.CurrentJSON.CreateCurrentJSON();
                     }
-                    else if (key == "DoorState")
+                }
+                else if (key == "ChargeLimitSoc")
+                {
+                    string v = value["stringValue"];
+                    if (v == null)
                     {
-                        string DoorState = value["stringValue"];
-                        if (!String.IsNullOrEmpty(DoorState))
+                        v = value["intValue"];
+                        if (v == null)
                         {
-                            if (DoorState.Contains("DriverFront"))
-                                car.teslaAPIState.AddValue("df", "int", 1, Tools.ToUnixTime(d), "vehicle_state");
-                            else
-                                car.teslaAPIState.AddValue("df", "int", 0, Tools.ToUnixTime(d), "vehicle_state");
-
-                            if (DoorState.Contains("DriverRear"))
-                                car.teslaAPIState.AddValue("dr", "int", 1, Tools.ToUnixTime(d), "vehicle_state");
-                            else
-                                car.teslaAPIState.AddValue("dr", "int", 0, Tools.ToUnixTime(d), "vehicle_state");
-
-                            if (DoorState.Contains("PassengerFront"))
-                                car.teslaAPIState.AddValue("pf", "int", 1, Tools.ToUnixTime(d), "vehicle_state");
-                            else
-                                car.teslaAPIState.AddValue("pf", "int", 0, Tools.ToUnixTime(d), "vehicle_state");
-
-                            if (DoorState.Contains("PassengerRear"))
-                                car.teslaAPIState.AddValue("pr", "int", 1, Tools.ToUnixTime(d), "vehicle_state");
-                            else
-                                car.teslaAPIState.AddValue("pr", "int", 0, Tools.ToUnixTime(d), "vehicle_state");
-
-                            if (DoorState.Contains("TrunkFront"))
-                                car.teslaAPIState.AddValue("ft", "int", 1, Tools.ToUnixTime(d), "vehicle_state");
-                            else
-                                car.teslaAPIState.AddValue("ft", "int", 0, Tools.ToUnixTime(d), "vehicle_state");
-
-                            if (DoorState.Contains("TrunkRear"))
-                                car.teslaAPIState.AddValue("rt", "int", 1, Tools.ToUnixTime(d), "vehicle_state");
-                            else
-                                car.teslaAPIState.AddValue("rt", "int", 0, Tools.ToUnixTime(d), "vehicle_state");
+                            continue;
                         }
-                        else if (value is JObject obj && obj.ContainsKey("doorValue"))
+                    }
+                    if (double.TryParse(v, NumberStyles.Any, CultureInfo.InvariantCulture, out double ChargeLimitSoc))
+                    {
+                        car.CurrentJSON.charge_limit_soc = (int)ChargeLimitSoc;
+                        car.CurrentJSON.CreateCurrentJSON();
+                    }
+                }
+                else if (key == "DestinationName")
+                {
+                    string v = value["stringValue"];
+
+                    car.CurrentJSON.active_route_destination = v;
+                    car.CurrentJSON.CreateCurrentJSON();
+
+                }
+                else if (key == "MinutesToArrival")
+                {
+                    string v = value["stringValue"];
+                    if (v == null)
+                    {
+                        v = value["doubleValue"];
+                        if (v == null)
                         {
-                            Dictionary<string, string> doorMapping = new Dictionary<string, string>
+                            continue;
+                        }
+                    }
+                    if (double.TryParse(v, NumberStyles.Any, CultureInfo.InvariantCulture, out double MinutesToArrival))
+                    {
+                        car.CurrentJSON.active_route_minutes_to_arrival = (int)MinutesToArrival;
+                        car.CurrentJSON.CreateCurrentJSON();
+                    }
+                }
+                else if (key == "MilesToArrival")
+                {
+                    string v = value["stringValue"];
+                    if (v == null)
+                    {
+                        v = value["doubleValue"];
+                        if (v == null)
+                        {
+                            continue;
+                        }
+                    }
+                    if (double.TryParse(v, NumberStyles.Any, CultureInfo.InvariantCulture, out double MilesToArrival))
+                    {
+                        car.CurrentJSON.active_route_km_to_arrival = (long)(MilesToArrival * 1.609344);
+                        car.CurrentJSON.CreateCurrentJSON();
+                    }
+                }
+                else if (key == "ExpectedEnergyPercentAtTripArrival")
+                {
+                    try
+                    {
+                        int? v = value["intValue"];
+                        car.CurrentJSON.active_route_energy_at_arrival = v;
+                        car.CurrentJSON.CreateCurrentJSON();
+                    }
+                    catch (Exception ex)
+                    {
+                        ex.ToExceptionless().Submit();
+                        Log(ex.ToString());
+                    }
+
+                }
+                else if (key == "RouteTrafficMinutesDelay")
+                {
+                    try
+                    {
+                        double v = value["doubleValue"];
+
+                        car.CurrentJSON.active_route_traffic_minutes_delay = v;
+                        car.CurrentJSON.CreateCurrentJSON();
+                    }
+                    catch (Exception ex)
+                    {
+                        ex.ToExceptionless().Submit();
+                        Log(ex.ToString());
+                    }
+                }
+                else if (key == "BatteryHeaterOn")
+                {
+                    string v = value["stringValue"];
+                    if (v == null)
+                    {
+                        v = value["booleanValue"];
+                        if (v == null)
+                        {
+                            continue;
+                        }
+                    }
+                    v = v.ToLower(CultureInfo.InvariantCulture);
+                    if (bool.TryParse(v, out bool BatteryHeaterOn))
+                    {
+                        car.CurrentJSON.current_battery_heater = BatteryHeaterOn;
+                        Log("BatteryHeaterOn: " + BatteryHeaterOn);
+                        car.CurrentJSON.CreateCurrentJSON();
+                    }
+                }
+                else if (key == "DefrostForPreconditioning")
+                {
+                    string v = value["stringValue"];
+                    if (v == null)
+                    {
+                        v = value["booleanValue"];
+                        if (v == null)
+                        {
+                            continue;
+                        }
+                    }
+                    v = v.ToLower(CultureInfo.InvariantCulture);
+                    if (bool.TryParse(v, out bool preconditioning))
+                    {
+                        car.CurrentJSON.current_is_preconditioning = preconditioning;
+                        Log("Preconditioning: " + preconditioning);
+                        car.CurrentJSON.CreateCurrentJSON();
+                    }
+                }
+                else if (key.StartsWith("TpmsPressure"))
+                {
+                    string suffix = key.Substring(key.Length - 2);
+                    string v = value["stringValue"];
+                    if (v == null)
+                    {
+                        v = value["doubleValue"];
+                        if (v == null)
+                        {
+                            continue;
+                        }
+                    }
+                    if (double.TryParse(v, NumberStyles.Any, CultureInfo.InvariantCulture, out double pressure))
+                    {
+                        pressure = Math.Round(pressure, 2);
+                        
+                        if (databaseCalls)
+                        {
+                            switch (suffix)
                             {
-                                { "DriverFront", "df" },
-                                { "PassengerFront", "pf" },
-                                { "DriverRear", "dr" },
-                                { "PassengerRear", "pr" },
-                                { "TrunkFront", "ft" },
-                                { "TrunkRear", "rt" }
-                            };
+                                case "Fl":
+                                    _ = car.DbHelper.InsertTPMSAsync(1, pressure, d);
+                                    car.CurrentJSON.tpms_pressure_fl = pressure;
+                                    break;
+                                case "Fr":
+                                    _ = car.DbHelper.InsertTPMSAsync(2, pressure, d);
+                                    car.CurrentJSON.tpms_pressure_fr = pressure;
+                                    break;
+                                case "Rl":
+                                    _ = car.DbHelper.InsertTPMSAsync(3, pressure, d);
+                                    car.CurrentJSON.tpms_pressure_rl = pressure;
+                                    break;
+                                case "Rr":
+                                    _ = car.DbHelper.InsertTPMSAsync(4, pressure, d);
+                                    car.CurrentJSON.tpms_pressure_rr = pressure;
+                                    break;
+                            }
+                        }
+                        car.CurrentJSON.CreateCurrentJSON();
+                        car.teslaAPIState.AddValue("tpms_pressure_" + suffix.ToLower(), "double", value, Tools.ToUnixTime(d), "vehicle_state");
+                        
+                    }
+                }
+                else if (key == "VehicleName")
+                {
+                    string v = value["stringValue"];
+                    if (!String.IsNullOrEmpty(v))
+                    {
+                        if (car.DisplayName != v)
+                        {
+                            Log("DisplayName: " + v);
+                            car.DisplayName = v;
+                            car.DbHelper.WriteCarSettings();
+                        }
+                    }
+                }
+                else if (key == "Trim")
+                {
+                    string v = value["stringValue"];
+                    if (!String.IsNullOrEmpty(v))
+                    {
+                        v = v.ToLower();
+                        if (car.TrimBadging != v)
+                        {
+                            Log("Trim: " + v);
+                            car.TrimBadging = v;
+                            car.DbHelper.WriteCarSettings();
+                            car.webhelper.UpdateEfficiency();
 
-                            JToken doors = obj["doorValue"];
+                            Log("Car Model Name: " + car.ModelName);
+                        }
+                    }
+                }
+                else if (key == "ServiceMode")
+                {
+                    string v = value["stringValue"];
+                    if (v == null)
+                    {
+                        v = value["booleanValue"];
+                        if (v == null)
+                        {
+                            continue;
+                        }
+                    }
+                    v = v.ToLower(CultureInfo.InvariantCulture);
+                    if (bool.TryParse(v, out bool serviceMode))
+                    {
+                        car.teslaAPIState.AddValue("in_service", "int", serviceMode ? 1 : 0, Tools.ToUnixTime(d), "vehicle_state");
+                    }
+                }
+                else if (key == "CarType")
+                {
+                    string v = value["stringValue"];
+                    if (v == null)
+                    {
+                        v = value["carTypeValue"];
+                        if (v == null)
+                        {
+                            continue;
+                        }
+                    }
+                    if (!String.IsNullOrEmpty(v))
+                    {
+                        v = v.Replace("CarType", "");
+                        v = v.ToLower();
 
-                            if (doors is JObject doorValues)
+                        if (car.CarType != v)
+                        {
+                            Log("CarType: " + v);
+                            car.CarType = v;
+                            car.CarSpecialType = "base";
+                            car.DbHelper.WriteCarSettings();
+                            car.webhelper.UpdateEfficiency();
+
+                            Log("Car Model Name: " + car.ModelName);
+                        }
+                    }
+                }
+                else if (key == "Version")
+                {
+                    string car_version = value["stringValue"];
+                    if (!String.IsNullOrEmpty(car_version))
+                    {
+                        if (car.CurrentJSON.current_car_version != car_version)
+                        {
+                            Log("Car Version: " + car_version);
+                            car.CurrentJSON.current_car_version = car_version;
+                            car.CurrentJSON.CreateCurrentJSON();
+
+                            if (databaseCalls)
                             {
-                                foreach (var dm in doorMapping) // close all doors
-                                    car.teslaAPIState.AddValue(dm.Value, "int", 0, Tools.ToUnixTime(d), "vehicle_state");
+                                car.DbHelper.SetCarVersion(car_version);
+                                car.webhelper.TaskerWakeupfile(true);
+                            }
+                        }
 
-                                foreach (var door in doorValues)
+                    }
+                }
+                else if (key == "SoftwareUpdateInstallationPercentComplete")
+                {
+                    string v1 = value["stringValue"];
+                    if (v1 == null)
+                    {
+                        v1 = value["intValue"];
+                        if (v1 == null)
+                        {
+                            continue;
+                        }
+                    }
+                    if (!int.TryParse(v1, NumberStyles.Any, CultureInfo.InvariantCulture, out int swUpdateInstalling))
+                    {
+                        continue;
+                    }
+
+                    if (car.CurrentJSON.software_update_version != "")
+                    {
+
+                        if (swUpdateInstalling == 1)
+                        {
+                            car.teslaAPIState.AddValue("software_update.status", "string", "Available", Tools.ToUnixTime(d), "vehicle_state");
+                        }
+                        if (swUpdateInstalling == 3)
+                        {
+                            car.teslaAPIState.AddValue("software_update.status", "string", "Downloading", Tools.ToUnixTime(d), "vehicle_state");
+                        }
+                        if (swUpdateInstalling > 10)
+                        {
+                            car.teslaAPIState.AddValue("software_update.status", "string", "Installing", Tools.ToUnixTime(d), "vehicle_state");
+                        }
+                    }
+                    else
+                    {
+                        car.teslaAPIState.AddValue("software_update.status", "string", "", Tools.ToUnixTime(d), "vehicle_state");
+                    }
+                        car.CurrentJSON.CreateCurrentJSON();
+
+                }
+                else if (key == "SoftwareUpdateVersion")
+                {
+                    string version = value["stringValue"];
+                    if (!String.IsNullOrEmpty(version) && version != " " && version.Length > 4)
+                    {
+                        car.teslaAPIState.AddValue("software_update.version", "string", version, Tools.ToUnixTime(d), "vehicle_state");
+                    }
+                    else
+                    {
+                        car.teslaAPIState.AddValue("software_update.version", "string", "", Tools.ToUnixTime(d), "vehicle_state");
+                    }
+                    car.CurrentJSON.CreateCurrentJSON();
+                }
+                else if (key == "DoorState")
+                {
+                    string DoorState = value["stringValue"];
+                    if (!String.IsNullOrEmpty(DoorState))
+                    {
+                        if (DoorState.Contains("DriverFront"))
+                            car.teslaAPIState.AddValue("df", "int", 1, Tools.ToUnixTime(d), "vehicle_state");
+                        else
+                            car.teslaAPIState.AddValue("df", "int", 0, Tools.ToUnixTime(d), "vehicle_state");
+
+                        if (DoorState.Contains("DriverRear"))
+                            car.teslaAPIState.AddValue("dr", "int", 1, Tools.ToUnixTime(d), "vehicle_state");
+                        else
+                            car.teslaAPIState.AddValue("dr", "int", 0, Tools.ToUnixTime(d), "vehicle_state");
+
+                        if (DoorState.Contains("PassengerFront"))
+                            car.teslaAPIState.AddValue("pf", "int", 1, Tools.ToUnixTime(d), "vehicle_state");
+                        else
+                            car.teslaAPIState.AddValue("pf", "int", 0, Tools.ToUnixTime(d), "vehicle_state");
+
+                        if (DoorState.Contains("PassengerRear"))
+                            car.teslaAPIState.AddValue("pr", "int", 1, Tools.ToUnixTime(d), "vehicle_state");
+                        else
+                            car.teslaAPIState.AddValue("pr", "int", 0, Tools.ToUnixTime(d), "vehicle_state");
+
+                        if (DoorState.Contains("TrunkFront"))
+                            car.teslaAPIState.AddValue("ft", "int", 1, Tools.ToUnixTime(d), "vehicle_state");
+                        else
+                            car.teslaAPIState.AddValue("ft", "int", 0, Tools.ToUnixTime(d), "vehicle_state");
+
+                        if (DoorState.Contains("TrunkRear"))
+                            car.teslaAPIState.AddValue("rt", "int", 1, Tools.ToUnixTime(d), "vehicle_state");
+                        else
+                            car.teslaAPIState.AddValue("rt", "int", 0, Tools.ToUnixTime(d), "vehicle_state");
+                    }
+                    else if (value is JObject obj && obj.ContainsKey("doorValue"))
+                    {
+                        Dictionary<string, string> doorMapping = new Dictionary<string, string>
+                        {
+                            { "DriverFront", "df" },
+                            { "PassengerFront", "pf" },
+                            { "DriverRear", "dr" },
+                            { "PassengerRear", "pr" },
+                            { "TrunkFront", "ft" },
+                            { "TrunkRear", "rt" }
+                        };
+
+                        JToken doors = obj["doorValue"];
+
+                        if (doors is JObject doorValues)
+                        {
+                            foreach (var dm in doorMapping) // close all doors
+                                car.teslaAPIState.AddValue(dm.Value, "int", 0, Tools.ToUnixTime(d), "vehicle_state");
+
+                            foreach (var door in doorValues)
+                            {
+                                string originalKey = door.Key;
+                                bool isOpen = door.Value.ToObject<bool>();
+
+                                // Übersetzung des Türnamens
+                                if (doorMapping.TryGetValue(originalKey, out string shortKey))
                                 {
-                                    string originalKey = door.Key;
-                                    bool isOpen = door.Value.ToObject<bool>();
-
-                                    // Übersetzung des Türnamens
-                                    if (doorMapping.TryGetValue(originalKey, out string shortKey))
-                                    {
-                                        car.teslaAPIState.AddValue(shortKey, "int", isOpen ? 1 : 0, Tools.ToUnixTime(d), "vehicle_state");
-                                    }
+                                    car.teslaAPIState.AddValue(shortKey, "int", isOpen ? 1 : 0, Tools.ToUnixTime(d), "vehicle_state");
                                 }
                             }
                         }
-                        else
-                        {
-                            car.teslaAPIState.AddValue("df", "int", 0, Tools.ToUnixTime(d), "vehicle_state");
-                            car.teslaAPIState.AddValue("dr", "int", 0, Tools.ToUnixTime(d), "vehicle_state");
-                            car.teslaAPIState.AddValue("pf", "int", 0, Tools.ToUnixTime(d), "vehicle_state");
-                            car.teslaAPIState.AddValue("pr", "int", 0, Tools.ToUnixTime(d), "vehicle_state");
-                            car.teslaAPIState.AddValue("ft", "int", 0, Tools.ToUnixTime(d), "vehicle_state");
-                            car.teslaAPIState.AddValue("rt", "int", 0, Tools.ToUnixTime(d), "vehicle_state");
-                        }
-
-                        Log("XXXX DoorState:" + DoorState);
-                        car.CurrentJSON.CreateCurrentJSON();
-
                     }
-                    else if (key == "Locked")
+                    else
                     {
-                        string v = value["stringValue"];
+                        car.teslaAPIState.AddValue("df", "int", 0, Tools.ToUnixTime(d), "vehicle_state");
+                        car.teslaAPIState.AddValue("dr", "int", 0, Tools.ToUnixTime(d), "vehicle_state");
+                        car.teslaAPIState.AddValue("pf", "int", 0, Tools.ToUnixTime(d), "vehicle_state");
+                        car.teslaAPIState.AddValue("pr", "int", 0, Tools.ToUnixTime(d), "vehicle_state");
+                        car.teslaAPIState.AddValue("ft", "int", 0, Tools.ToUnixTime(d), "vehicle_state");
+                        car.teslaAPIState.AddValue("rt", "int", 0, Tools.ToUnixTime(d), "vehicle_state");
+                    }
+
+                    Log("XXXX DoorState:" + DoorState);
+                    car.CurrentJSON.CreateCurrentJSON();
+
+                }
+                else if (key == "Locked")
+                {
+                    string v = value["stringValue"];
+                    if (v == null)
+                    {
+                        v = value["booleanValue"];
                         if (v == null)
                         {
-                            v = value["booleanValue"];
-                            if (v == null)
-                            {
-                                continue;
-                            }
-                        }
-                        v = v.ToLower(CultureInfo.InvariantCulture);
-                        if (bool.TryParse(v, out bool l))
-                        {
-                            car.teslaAPIState.AddValue("locked", "bool", l, Tools.ToUnixTime(d), "vehicle_state");
-                            car.CurrentJSON.CreateCurrentJSON();
+                            continue;
                         }
                     }
-                    else if (key.EndsWith("Window"))
+                    v = v.ToLower(CultureInfo.InvariantCulture);
+                    if (bool.TryParse(v, out bool l))
                     {
-                        string apistatekey = key.ToLower().Insert(2, "_");
-                        string Window = value["stringValue"];
-                        if (Window == null)
-                        {
-                            Window = value["windowStateValue"];
-                            if (Window == null)
-                            {
-                                continue;
-                            }
-                        }
-                        Log("Window: " + key + " / " + Window);
-                        if (!String.IsNullOrEmpty(Window))
-                        {
-                            int apistatevalue = 0;
-                            if (Window.Contains("Open"))
-                                apistatevalue = 1;
-
-                            car.teslaAPIState.AddValue(apistatekey, "int", apistatevalue, Tools.ToUnixTime(d), "vehicle_state");
-                        }
-                        else
-                            car.teslaAPIState.AddValue(apistatekey, "int", 0, Tools.ToUnixTime(d), "vehicle_state");
-
+                        car.teslaAPIState.AddValue("locked", "bool", l, Tools.ToUnixTime(d), "vehicle_state");
                         car.CurrentJSON.CreateCurrentJSON();
                     }
-                    else if (key == "DetailedChargeState")
+                }
+                else if (key.EndsWith("Window"))
+                {
+                    string apistatekey = key.ToLower().Insert(2, "_");
+                    string Window = value["stringValue"];
+                    if (Window == null)
                     {
-                        string DetailedChargeState = value["detailedChargeStateValue"];
-
-                        if (!String.IsNullOrEmpty(DetailedChargeState))
+                        Window = value["windowStateValue"];
+                        if (Window == null)
                         {
-                            lastDetailedChargeState = DetailedChargeState;
+                            continue;
+                        }
+                    }
+                    Log("Window: " + key + " / " + Window);
+                    if (!String.IsNullOrEmpty(Window))
+                    {
+                        int apistatevalue = 0;
+                        if (Window.Contains("Open"))
+                            apistatevalue = 1;
 
-                            await CheckDetailedChargeStateAsync(d);
+                        car.teslaAPIState.AddValue(apistatekey, "int", apistatevalue, Tools.ToUnixTime(d), "vehicle_state");
+                    }
+                    else
+                        car.teslaAPIState.AddValue(apistatekey, "int", 0, Tools.ToUnixTime(d), "vehicle_state");
 
-                            if (IsCharging && DetailedChargeState == "DetailedChargeStateStopped")
+                    car.CurrentJSON.CreateCurrentJSON();
+                }
+                else if (key == "DetailedChargeState")
+                {
+                    string DetailedChargeState = value["detailedChargeStateValue"];
+
+                    if (!String.IsNullOrEmpty(DetailedChargeState))
+                    {
+                        lastDetailedChargeState = DetailedChargeState;
+
+                        await CheckDetailedChargeStateAsync(d);
+
+                        if (DetailedChargeState != "DetailedChargeStateCharging")
+                        {
+                            if (IsCharging && charge_energy_added != null)
                             {
-                                Log("Stop Charging by DetailedChargeState");
+                                using (MySqlCommand cmd = new MySqlCommand())
+                                {
+                                    cmd.Parameters.AddWithValue("@charge_energy_added", charge_energy_added);
+                                    await InsertChargingAsync(d, cmd);
+                                }
+                            }
+
+                            if (acCharging)
+                            {
+                                Log("Stop AC Charging by DetailedChargeState");
                                 acCharging = false;
+                            }
+
+                            if (dcCharging)
+                            {
+                                Log("Stop DC Charging by DetailedChargeState");
                                 dcCharging = false;
                             }
-
-                            if (DetailedChargeState.Contains("DetailedChargeStateNoPower") ||
-                                DetailedChargeState.Contains("DetailedChargeStateStarting") ||
-                                DetailedChargeState.Contains("DetailedChargeStateCharging") ||
-                                DetailedChargeState.Contains("DetailedChargeStateComplete") ||
-                                DetailedChargeState.Contains("DetailedChargeStateStopped"))
-                            {
-                                car.CurrentJSON.current_plugged_in = true;
-                            }
-                            else
-                            {
-                                car.CurrentJSON.current_plugged_in = false;
-                            }
-                            car.CurrentJSON.CreateCurrentJSON();
-
                         }
-                        Log("DetailedChargeState: " + DetailedChargeState);
+
+                        if (DetailedChargeState.Contains("DetailedChargeStateNoPower") ||
+                            DetailedChargeState.Contains("DetailedChargeStateStarting") ||
+                            DetailedChargeState.Contains("DetailedChargeStateCharging") ||
+                            DetailedChargeState.Contains("DetailedChargeStateComplete") ||
+                            DetailedChargeState.Contains("DetailedChargeStateStopped"))
+                        {
+                            car.CurrentJSON.current_plugged_in = true;
+                        }
+                        else
+                        {
+                            car.CurrentJSON.current_plugged_in = false;
+                        }
+                        car.CurrentJSON.CreateCurrentJSON();
 
                     }
+                    Log("DetailedChargeState: " + DetailedChargeState);
+
                 }
             }
         }
@@ -906,6 +956,10 @@ namespace TeslaLogger
                 {
                     string key = jj["key"];
                     dynamic value = jj["value"];
+
+                    // Skip invalid values early
+                    if (value.ContainsKey("invalid") && value["invalid"] == true)
+                        continue;
 
                     if (key == "ACChargingEnergyIn" && charge_energy_added == null)
                     {
@@ -1063,11 +1117,20 @@ namespace TeslaLogger
                         }
                         if (double.TryParse(v1, NumberStyles.Any, CultureInfo.InvariantCulture, out double IdealBatteryRange))
                         {
-                            lastIdealBatteryRange = Tools.MlToKm(IdealBatteryRange, 1);
-                            lastRatedRange = lastIdealBatteryRange;
-                            car.CurrentJSON.current_ideal_battery_range_km = lastIdealBatteryRange;
-                            car.CurrentJSON.current_battery_range_km = lastIdealBatteryRange;
-                            changed = true;
+                            if (IdealBatteryRange != 999)
+                            {
+                                SetIdealRange(IdealBatteryRange);
+                                changed = true;
+                            }
+                            else
+                            {
+                                if (!car.Raven)
+                                {
+                                    Log("Raven detected by IdealBatteryRange == 999");
+                                    car.Raven = true;
+                                    car.WriteSettings();
+                                }
+                            }
                         }
                     }
                     else if (key == "RatedRange")
@@ -1086,6 +1149,11 @@ namespace TeslaLogger
                             lastRatedRange = Tools.MlToKm(RatedRange, 1);
                             car.CurrentJSON.current_battery_range_km = lastRatedRange;
                             changed = true;
+
+                            if (car.Raven)
+                            {
+                                SetIdealRange(RatedRange);
+                            }
                         }
                     }
                 }
@@ -1100,6 +1168,14 @@ namespace TeslaLogger
                     await InsertChargingAsync(d, cmd);
                 }
             }
+        }
+
+        private void SetIdealRange(double IdealBatteryRange)
+        {
+            lastIdealBatteryRange = Tools.MlToKm(IdealBatteryRange, 1);
+            lastRatedRange = lastIdealBatteryRange;
+            car.CurrentJSON.current_ideal_battery_range_km = lastIdealBatteryRange;
+            car.CurrentJSON.current_battery_range_km = lastIdealBatteryRange;
         }
 
         private async Task InsertChargingAsync(DateTime d, MySqlCommand cmd)
@@ -1232,7 +1308,7 @@ namespace TeslaLogger
                             {
                                 if (lastLatitude != 0 && lastLongitude != 0)
                                 {
-                                    double bearing = Tools.CalculateBearing(lastLatitude, lastLongitude, latitude.Value, longitude.Value);
+                                    double bearing = Tools.CalculateBearing(lastLatitude, lastLongitude, latitude.Value, longitude.Value, reverse);
                                     car.CurrentJSON.heading = (int)bearing;
                                 }
 
@@ -1326,6 +1402,20 @@ namespace TeslaLogger
             }
         }
 
+        private bool IsSkippedForVin(dynamic vinArray)
+        {
+            if (vinArray is JArray array)
+            {
+                foreach (dynamic vin in array)
+                {
+                    if (vin?.ToString() == car.Vin)
+                        return true;
+                }
+            }
+
+            return false;
+        }
+
         private void handleLoginResponse(dynamic j)
         {
             try
@@ -1335,6 +1425,7 @@ namespace TeslaLogger
                 
                 if (updated_vehicles == "1")
                 {
+                    tokenRefreshFailedRetryCount = 0;
                     string cfg = j["Config"];
                     Log("LoginRespone: OK / Config: " + cfg);
                     return;
@@ -1344,21 +1435,20 @@ namespace TeslaLogger
 
                 if (skipped_vehicles != null)
                 {
-                    dynamic missing_key = skipped_vehicles["missing_key"];
-
-                    if (missing_key is JArray arrayMissing_key)
+                    if (IsSkippedForVin(skipped_vehicles["missing_key"]))
                     {
-                        if (arrayMissing_key?.Count == 1)
-                        {
-                            dynamic mkvin = arrayMissing_key[0];
-                            if (mkvin?.ToString() == car.Vin)
-                            {
-                                Log("LoginRespone: missing_key");
-                                car.CurrentJSON.FatalError = "missing_key";
-                                car.CurrentJSON.CreateCurrentJSON();
-                                return;
-                            }
-                        }
+                        Log("LoginRespone: missing_key");
+                        car.CurrentJSON.FatalError = "missing_key";
+                        car.CurrentJSON.CreateCurrentJSON();
+                        return;
+                    }
+
+                    if (IsSkippedForVin(skipped_vehicles["max_configs"]))
+                    {
+                        Log("LoginRespone: max_configs");
+                        car.CurrentJSON.FatalError = "max_configs";
+                        car.CurrentJSON.CreateCurrentJSON();
+                        return;
                     }
                 }
 
@@ -1373,7 +1463,23 @@ namespace TeslaLogger
                 else if (response.ToString().Contains("token expired"))
                 {
                     Log("Login Error: token expired!");
-                    car.webhelper.GetToken();
+                    string newToken = car.webhelper.GetToken();
+
+                    if (String.IsNullOrEmpty(newToken) || newToken == "NULL")
+                    {
+                        tokenRefreshFailedRetryCount++;
+                        int backoffMs = tokenRefreshFailedBackoffMs;
+                        for (int i = 1; i < tokenRefreshFailedRetryCount && backoffMs < tokenRefreshFailedBackoffMaxMs; i++)
+                            backoffMs = Math.Min(backoffMs * 2, tokenRefreshFailedBackoffMaxMs);
+
+                        Log("Token refresh failed! No relogin. Backoff " + backoffMs / 1000 + "s (retry " + tokenRefreshFailedRetryCount + ")");
+                        Thread.Sleep(backoffMs);
+                    }
+                    else
+                    {
+                        tokenRefreshFailedRetryCount = 0;
+                        handleTokenRefreshed?.Invoke(this, EventArgs.Empty);
+                    }
                 }
             }
             catch (Exception ex)
@@ -1434,7 +1540,13 @@ namespace TeslaLogger
                                 break;
                         }
 
-                        await DBHelper.ExecuteSQLQueryAsync($"insert into alert_audiences (alertsID,audienceID) values ({id}, {aid})");
+                        if (aid < 0)
+                            continue; // unknown audience was already reported above - do not store -1
+
+                        // the same audience can appear twice in one alert payload (or the same alert
+                        // is processed again) - "insert ignore" keeps this idempotent instead of
+                        // throwing "Duplicate entry '<alertID>-<audienceID>' for key 'PRIMARY'"
+                        await DBHelper.ExecuteSQLQueryAsync($"insert ignore into alert_audiences (alertsID,audienceID) values ({id}, {aid})");
                     }
                 }
             }
@@ -1557,8 +1669,13 @@ namespace TeslaLogger
                         if (cols.Any(key.Equals))
                         {
 
-                            double d;
                             dynamic value = jj["value"];
+
+                            // Skip invalid values early
+                            if (value.ContainsKey("invalid") && value["invalid"] == true)
+                                continue;
+
+                            double d;
                             if (value.ContainsKey("stringValue"))
                             {
                                 string v1 = value["stringValue"];
@@ -1725,9 +1842,10 @@ namespace TeslaLogger
             if (lastPackVoltage == null)
                 return null;
 
-            var kw = lastPackVoltage * lastPackCurrent / 1000.0 * -1 * 1.3596;
-            Log($"lastPackVoltage: {lastPackVoltage:F1}V / lastPackCurrent: {lastPackCurrent:F1}A / Power: {kw:F1} PS");
-            return decimal.Round((decimal)kw, 1);
+            var PS = lastPackVoltage * lastPackCurrent / 1000.0 * -1 * 1.3596;
+            PS = PS * 0.9; // Wirkungsgrad
+            Log($"lastPackVoltage: {lastPackVoltage:F1}V / lastPackCurrent: {lastPackCurrent:F1}A / Power: {PS:F1} PS");
+            return decimal.Round((decimal)PS, 1);
         }
 
         private async Task StartDCChargingAsync(DateTime date)
@@ -1776,6 +1894,10 @@ namespace TeslaLogger
                     {
                         dynamic value = jj["value"];
 
+                        // Skip invalid values early
+                        if (value.ContainsKey("invalid") && value["invalid"] == true)
+                            continue;
+
                         if (key == "ChargeState")
                         {
                             if (value.ContainsKey("stringValue"))
@@ -1796,7 +1918,7 @@ namespace TeslaLogger
                                         Driving = false;
                                     }
 
-                                    if (!acCharging)
+                                    if (!acCharging && lastDetailedChargeState == "")
                                     {
                                         var current = PackCurrent(j, date);
 
@@ -1810,7 +1932,7 @@ namespace TeslaLogger
                                 }
                                 else if (v1 == "Idle")
                                 {
-                                    if (acCharging)
+                                    if (acCharging && lastDetailedChargeState == "")
                                     {
                                         Log("Stop AC Charging ***");
                                         acCharging = false;
@@ -1854,6 +1976,15 @@ namespace TeslaLogger
                                     driving = false;
                                 }
                                 continue;
+                            }
+
+                            if (v1.EndsWith("D"))
+                            {
+                                reverse = false;
+                            }
+                            else if (v1.EndsWith("R"))
+                            {
+                                reverse = true;
                             }
 
                             if (v1.EndsWith("P"))
@@ -2114,3 +2245,4 @@ namespace TeslaLogger
         }
     }
 }
+

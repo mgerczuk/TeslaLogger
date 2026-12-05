@@ -1,18 +1,21 @@
-﻿using System;
-using System.Collections.Generic;
-using System.Text;
-using System.IO;
-using MySql.Data.MySqlClient;
-using System.Text.RegularExpressions;
-using System.Reflection;
-using System.Threading;
-using System.Net;
-using System.IO.Compression;
 using Exceptionless;
-using System.Threading.Tasks;
+using Exceptionless.Logging;
+using Microsoft.AspNetCore.Authentication;
+using MySql.Data.MySqlClient;
+using MySqlX.XDevAPI.Common;
 using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
+using System;
+using System.Collections.Generic;
 using System.Diagnostics;
+using System.IO;
+using System.IO.Compression;
 using System.Net.Http;
+using System.Reflection;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Threading.Tasks;
 
 namespace TeslaLogger
 {
@@ -21,11 +24,13 @@ namespace TeslaLogger
     {
         private const string cmd_restart_path = "/tmp/teslalogger-cmd-restart.txt";
         private const string TPMSSchemaVersion = "TPMSSchemaVersion";
+        private const string WatchtowerAuthorizationToken = "Bearer teslalogger";
+        private const int WatchtowerTimeoutSeconds = 30;
         private static bool shareDataOnStartup; // defaults to false;
         private static Timer timer;
 
         private static DateTime lastTeslaLoggerVersionCheck = DateTime.UtcNow;
-        private static Object lastTeslaLoggerVersionCheckObj = new object();
+        private static readonly SemaphoreSlim lastTeslaLoggerVersionCheckObj = new SemaphoreSlim(1, 1);
         internal static DateTime GetLastVersionCheck() { return lastTeslaLoggerVersionCheck; }
 
         internal static CancellationTokenSource done = new CancellationTokenSource();
@@ -33,6 +38,9 @@ namespace TeslaLogger
         private static Task ComfortingMessages; // defaults to null;
         private static CancellationTokenSource comfortingMessagesCTS = new CancellationTokenSource();
         public static bool DownloadUpdateAndInstallStarted; // defaults to false;
+        // current phase of the running update - reported with the "error" step, if the update
+        // thread throws between "start" and "download" (see DownloadUpdateAndInstall catch)
+        private static string currentUpdatePhase = "";
 
         public static void StopComfortingMessagesThread()
         {
@@ -1260,10 +1268,141 @@ PRIMARY KEY(id)
             return temp;
         }
 
-        public static async void DownloadUpdateAndInstall()
+        public static async Task DownloadUpdateAndInstall()
+        {
+            try
+            {
+                await DownloadUpdateAndInstallInternal();
+            }
+            catch (Exception ex)
+            {
+                // DownloadUpdateAndInstall() is called fire-and-forget (without await), without this
+                // wrapper exceptions would be unobserved task exceptions and silently lost
+                ex.ToExceptionless().FirstCarUserID().Submit();
+                Logfile.Log("Error in DownloadUpdateAndInstall: " + ex.ToString());
+                Logfile.ExceptionWriter(ex, "Error in DownloadUpdateAndInstall");
+
+                // close the gap in the central update log: without this, an exception between the
+                // "start" step and "download" (backup/optipng/certupdate/housekeeping) left a start
+                // row without any error information - the device looked silently dead
+                if (File.Exists(FileManager.GetCmdUpdatedTxt()))
+                {
+                    ReportUpdateStep("error", "error", currentUpdatePhase + ": " + ex.GetType().Name + ": " + ex.Message);
+                }
+            }
+        }
+
+        // central update logging: every important update step is reported to teslalogger.de
+        // (MySQL table teslalogger_update_log) so stuck or failing devices can be found with SQL
+        public static void ReportUpdateStep(string step, string status, string detail = "")
+        {
+            try
+            {
+                if (Tools.IsDocker())
+                {
+                    return;
+                }
+
+                Thread t = new Thread(() =>
+                {
+                    try
+                    {
+                        // right after a reboot the local MariaDB may still be starting - the token
+                        // comes from the DB, so give it some time here (this thread blocks nothing).
+                        // a fresh installation without cars answers immediately: no point in retrying
+                        string token = string.Empty;
+                        for (int x = 0; x < 15 && token.Length == 0; x++)
+                        {
+                            token = GetUpdateLogToken(out bool dbAnswered);
+                            if (token.Length == 0 && !dbAnswered)
+                            {
+                                Thread.Sleep(2000);
+                            }
+                            else
+                            {
+                                break;
+                            }
+                        }
+
+                        string version = Assembly.GetExecutingAssembly().GetName().Version.ToString();
+                        string channel = File.Exists("BETA") ? "beta" : "stable";
+                        if (detail != null && detail.Length > 400)
+                        {
+                            detail = detail.Substring(0, 400);
+                        }
+                        string url = "https://teslalogger.de/update_log.php"
+                            + "?token=" + Uri.EscapeDataString(token)
+                            + "&step=" + Uri.EscapeDataString(step)
+                            + "&status=" + Uri.EscapeDataString(status)
+                            + "&version=" + Uri.EscapeDataString(version)
+                            + "&channel=" + Uri.EscapeDataString(channel)
+                            + "&detail=" + Uri.EscapeDataString(detail ?? string.Empty);
+                        using (HttpClient httpClient = new HttpClient())
+                        {
+                            httpClient.Timeout = TimeSpan.FromSeconds(20);
+                            _ = httpClient.GetStringAsync(url).GetAwaiter().GetResult();
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        // central update logging must never break the update itself
+                        Logfile.Log("ReportUpdateStep failed: " + ex.Message);
+                    }
+                });
+                t.IsBackground = true;
+                t.Start();
+            }
+            catch (Exception) { }
+        }
+
+        private static string GetUpdateLogToken(out bool dbAnswered)
+        {
+            // same identifier as the Exceptionless user identity (Tools.FirstCarUserID)
+            try
+            {
+                return EventBuilderExtension.GetFirstCarUserID(out dbAnswered) ?? string.Empty;
+            }
+            catch (Exception)
+            {
+                dbAnswered = false;
+                return string.Empty;
+            }
+        }
+
+        // free SD card space for the central update log (early warning for "disk full" update failures)
+        private static string GetFreeSpaceDetail()
+        {
+            try
+            {
+                return "free: " + Tools.FreeDiskSpaceMB() + " MB";
+            }
+            catch (Exception)
+            {
+                return "free: ?";
+            }
+        }
+
+        // TLUpdate writes /etc/teslalogger/update_done.txt after its copy step - report and delete it here,
+        // because TLUpdate itself has no tasker token and no database connection
+        private static void CheckUpdateDoneMarker()
+        {
+            try
+            {
+                const string marker = "/etc/teslalogger/update_done.txt";
+                if (File.Exists(marker))
+                {
+                    ReportUpdateStep("update_done", "ok", File.ReadAllText(marker));
+                    File.Delete(marker);
+                }
+            }
+            catch (Exception) { }
+        }
+
+        private static async Task DownloadUpdateAndInstallInternal()
         {
             DownloadUpdateAndInstallStarted = true;
             CheckNET8Installed();
+            CheckUpdateDoneMarker();
 
             if (File.Exists(FileManager.GetCmdUpdatedTxt()))
             {
@@ -1292,12 +1431,30 @@ PRIMARY KEY(id)
             Logfile.Log("Start update");
             ExceptionlessClient.Default.CreateLog("Install", "Start update from " + Assembly.GetExecutingAssembly().GetName().Version).Submit();
 
+            // first step of every update: was it triggered by the web gui (update_manual.txt from
+            // update.php) or by the daily version check - plus free SD space as early warning
+            string startDetail = "automatic";
+            try
+            {
+                if (File.Exists("/etc/teslalogger/update_manual.txt"))
+                {
+                    startDetail = "manual";
+                    File.Delete("/etc/teslalogger/update_manual.txt");
+                }
+            }
+            catch (Exception) { }
+            try
+            {
+                startDetail += ", " + GetFreeSpaceDetail();
+            }
+            catch (Exception) { }
+            startDetail += ", to " + WebHelper.GetOnlineTeslaloggerVersion();
+            ReportUpdateStep("start", "start", startDetail);
+            currentUpdatePhase = "backup";
+
             if (Tools.IsDockerNET8())
             {
-                Logfile.Log("use Watchtower");
-                HttpClient client = new HttpClient();
-                client.DefaultRequestHeaders.Add("Authorization", "Bearer teslalogger");
-                client.GetAsync("http://watchtower:8080/v1/update").Wait();
+                await WatchtowerUpdateAsync();
                 return;
             }
             else if (Tools.IsMono() || Tools.IsDotnet8())
@@ -1309,16 +1466,20 @@ PRIMARY KEY(id)
 
                 if (!File.Exists("NOBACKUPONUPDATE"))
                 {
+                    // a failing backup must not abort the update
+                    try
+                    {
                     Logfile.Log("Create backup");
                     Tools.ExecMono("/bin/bash", "/etc/teslalogger/backup.sh");
                 }
-
-                if (!Tools.ExecMono("git", "--version", false).Contains("git version"))
+                    catch (Exception ex)
                 {
-                    Tools.ExecMono("apt-get", "-y install git");
-                    Tools.ExecMono("git", "--version");
+                        ex.ToExceptionless().FirstCarUserID().Submit();
+                        Logfile.Log("Exception creating backup: " + ex.ToString());
+                    }
                 }
 
+                currentUpdatePhase = "optipng";
                 if (!File.Exists("/usr/bin/optipng") || !Tools.ExecMono("optipng", "-version", false).Contains("OptiPNG version"))
                 {
                     Logfile.Log("Try to install optipng");
@@ -1338,64 +1499,54 @@ PRIMARY KEY(id)
                     }
                 }
 
-                Tools.ExecMono("rm", "-rf /etc/teslalogger/git/*");
-
-                Tools.ExecMono("rm", "-rf /etc/teslalogger/git");
-                Tools.ExecMono("mkdir", "/etc/teslalogger/git");
+                currentUpdatePhase = "certupdate";
                 CertUpdate();
 
                 // run housekeeping to make sure there is enough free disk space
-
+                currentUpdatePhase = "housekeeping";
                 Tools.Housekeeping();
 
-                // download update package from github
-                // download update package from github
+                // download update package from teslalogger.de
+                currentUpdatePhase = "download";
                 bool httpDownloadSuccessful = false;
                 bool zipExtractSuccessful = false;
-                string GitHubURL = "https://gitlab.lan/root/teslalogger/-/archive/master2/teslalogger-master2.zip";
-                string master = "master";
-
-                if (File.Exists("BRANCH"))
+                string updateURL = Environment.GetEnvironmentVariable("TESLALOGGER_UPDATE_URL");
+                if (string.IsNullOrEmpty(updateURL))
                 {
-                    var branch = File.ReadAllText("BRANCH").Trim();
-
-                    if (WebHelper.BranchExists(branch, out HttpStatusCode statusCode))
+                    if (File.Exists("BETA"))
                     {
-                        Logfile.Log($"YOU ARE USING BRANCH: " + branch);
-
-                        GitHubURL = "https://gitlab.lan/root/teslalogger/-/archive/" + branch + "/teslalogger-" + branch + ".zip";
-                        master = branch;
+                        Logfile.Log("YOU ARE USING BETA UPDATES");
+                        updateURL = "https://teslalogger.de/upload/RPI-NET8-beta.zip";
                     }
                     else
                     {
-                        Logfile.Log($"BRANCH NOT EXIST: " + branch);
-
-                        if (statusCode == HttpStatusCode.NotFound)
-                        {
-                            File.Delete("BRANCH");
-                            Logfile.Log("BRANCH file deleted!");
-                        }
+                        updateURL = "https://teslalogger.de/upload/RPI-NET8.zip";
                     }
                 }
 
-
-                string updatepackage = "/etc/teslalogger/tmp/master.zip";
+                // do NOT put the package into /etc/teslalogger/tmp: UpdateGrafana() runs in parallel
+                // at startup and wipes the whole tmp folder (rm -rf /etc/teslalogger/tmp/*), which
+                // deletes the zip while it is still being written (open file on Linux -> no error,
+                // but File.Exists() is false afterwards and the update silently aborts)
+                string updatepackage = "/etc/teslalogger/update.zip";
                 try
                 {
-                    if (!Directory.Exists("/etc/teslalogger/tmp"))
-                    {
-                        _ = Directory.CreateDirectory("/etc/teslalogger/tmp");
-                    }
                     if (File.Exists(updatepackage))
                     {
                         File.Delete(updatepackage);
                     }
-                    using (WebClient wc = new WebClient())
+                    using (HttpClient httpClient = new HttpClient())
                     {
-                        Logfile.Log($"downloading update package from {GitHubURL}");
-                        wc.DownloadFile(GitHubURL, updatepackage);
+                        Logfile.Log($"downloading update package from {updateURL}");
+                        using (CancellationTokenSource cts = new CancellationTokenSource(TimeSpan.FromMinutes(5)))
+                        using (Stream downloadStream = await httpClient.GetStreamAsync(updateURL, cts.Token))
+                        using (FileStream fileStream = new FileStream(updatepackage, FileMode.Create, FileAccess.Write, FileShare.None, 81920, useAsync: true))
+                    {
+                            await downloadStream.CopyToAsync(fileStream, 81920, cts.Token);
+                        }
                         Logfile.Log($"update package downloaded to {updatepackage}");
                         httpDownloadSuccessful = true;
+                        ReportUpdateStep("download", "ok", updateURL);
 
                         ExceptionlessClient.Default.CreateLog("Install", "Update Download successful").Submit();
                     }
@@ -1403,11 +1554,13 @@ PRIMARY KEY(id)
                 catch (Exception ex)
                 {
                     ex.ToExceptionless().FirstCarUserID().Submit();
-                    Logfile.Log("Exception during download from github: " + ex.ToString());
-                    Logfile.ExceptionWriter(ex, "Exception during download from github");
+                    Logfile.Log("Exception during download from teslalogger.de: " + ex.ToString());
+                    Logfile.ExceptionWriter(ex, "Exception during download from teslalogger.de");
+                    ReportUpdateStep("download", "error", ex.Message);
                 }
 
-                // unzip downloaded update package
+                // unzip downloaded update package, the zip contains folder "TeslaLogger" at its root
+                currentUpdatePhase = "unzip";
                 if (httpDownloadSuccessful)
                 {
                     try
@@ -1420,28 +1573,29 @@ PRIMARY KEY(id)
                             }
                             Directory.CreateDirectory("/etc/teslalogger/git");
 
-                            if (Directory.Exists("/etc/teslalogger/tmp/zip"))
-                            {
-                                Directory.Delete("/etc/teslalogger/tmp/zip", true);
-                            }
-                            Logfile.Log($"unzip update package {updatepackage} to /etc/teslalogger/tmp/zip");
-                            ZipFile.ExtractToDirectory(updatepackage, "/etc/teslalogger/tmp/zip");
-                            // GitHub zip contains folder "TeslaLogger-master" so we have to move files around
-                            if (Directory.Exists("/etc/teslalogger/tmp/zip/TeslaLogger-" + master))
-                            {
-                                Logfile.Log($"move update files from /etc/teslalogger/tmp/zip/TeslaLogger-" + master + " to /etc/teslalogger/git");
-                                // Tools.ExecMono("mv", "/etc/teslalogger/tmp/zip/TeslaLogger-" + master + " /etc/teslalogger/git");
-                                Tools.CopyFilesRecursively(new DirectoryInfo("/etc/teslalogger/tmp/zip/TeslaLogger-" + master), new DirectoryInfo("/etc/teslalogger/git"), null, false);
-                                Directory.Delete("/etc/teslalogger/tmp/zip/TeslaLogger-" + master, true);
+                            Logfile.Log($"unzip update package {updatepackage} to /etc/teslalogger/git");
+                            ZipFile.ExtractToDirectory(updatepackage, "/etc/teslalogger/git");
 
                                 if (Directory.Exists("/etc/teslalogger/git/TeslaLogger/GrafanaPlugins"))
                                 {
                                     Logfile.Log("update package: download and unzip successful");
                                     zipExtractSuccessful = true;
 
+                                // free the ~60 MB again, the package is extracted now
+                                try
+                                {
+                                    File.Delete(updatepackage);
+                                }
+                                catch (Exception) { }
+
                                     ExceptionlessClient.Default.CreateLog("Install", "Update Zip Extract Successful").FirstCarUserID().Submit();
+                                ReportUpdateStep("unzip", "ok", GetFreeSpaceDetail());
                                 }
                             }
+                        else
+                        {
+                            Logfile.Log("update package missing after download: " + updatepackage);
+                            ReportUpdateStep("unzip", "error", "package missing after download");
                         }
                     }
                     catch (Exception ex)
@@ -1449,39 +1603,100 @@ PRIMARY KEY(id)
                         ex.ToExceptionless().FirstCarUserID().Submit();
                         Logfile.Log("Exception during unzip of downloaded update package: " + ex.ToString());
                         Logfile.ExceptionWriter(ex, "Exception during unzip of downloaded update package");
+                        ReportUpdateStep("unzip", "error", ex.Message);
                     }
                 }
 
-                // git clone fallback
-                if (httpDownloadSuccessful == false || zipExtractSuccessful == false)
+                if (zipExtractSuccessful == false)
                 {
-                    for (int x = 1; x < 10; x++)
-                    {
-                        Logfile.Log("git clone: try " + x);
-                        Tools.ExecMono("git", "clone --depth=1 --progress -b master2 https://gitlab.lan/root/teslalogger.git /etc/teslalogger/git/", true, true);
+                    Logfile.Log("update aborted: download or unzip of update package failed");
+                    ReportUpdateStep("abort", "error");
 
-                        if (Directory.Exists("/etc/teslalogger/git/TeslaLogger/GrafanaPlugins"))
+                    // the update wrote cmd_updated.txt at its start - remove it again, otherwise
+                    // every further update attempt would end in "Update skipped!"
+                    try
                         {
-                            Logfile.Log("git clone success!");
-                            break;
+                        if (File.Exists(FileManager.GetCmdUpdatedTxt()))
+                        {
+                            File.Delete(FileManager.GetCmdUpdatedTxt());
+                            Logfile.Log("deleted " + FileManager.GetCmdUpdatedTxt());
                         }
-                        Logfile.Log("Git failed. Retry in 30 sec!");
-                        System.Threading.Thread.Sleep(30000);
                     }
+                    catch (Exception ex)
+                    {
+                        ex.ToExceptionless().FirstCarUserID().Submit();
+                        Logfile.Log("Exception deleting cmd_updated.txt: " + ex.ToString());
+                    }
+                    return;
                 }
 
-                Tools.CopyFilesRecursively(new DirectoryInfo("/etc/teslalogger/git/TeslaLogger/GrafanaPlugins"), new DirectoryInfo("/var/lib/grafana/plugins"));
-                Tools.CopyFilesRecursively(new DirectoryInfo("/etc/teslalogger/git/TeslaLogger/www"), new DirectoryInfo("/var/www/html"));
-                Tools.CopyFile("/etc/teslalogger/git/TeslaLogger/bin/geofence.csv", "/etc/teslalogger/geofence.csv");
-                Tools.CopyFile("/etc/teslalogger/git/TeslaLogger/GrafanaConfig/sample.yaml", "/etc/grafana/provisioning/dashboards/sample.yaml");
-
-                if (!Directory.Exists("/var/lib/grafana/dashboards"))
+                // each copy is protected on its own: one failing copy (e.g. locked file, missing
+                // source) must not abort the whole update and prevent TLUpdate.exe from starting
+                currentUpdatePhase = "copy";
+                try
                 {
-                    Directory.CreateDirectory("/var/lib/grafana/dashboards");
+                Tools.CopyFilesRecursively(new DirectoryInfo("/etc/teslalogger/git/TeslaLogger/GrafanaPlugins"), new DirectoryInfo("/var/lib/grafana/plugins"));
+                }
+                catch (Exception ex)
+                {
+                    ex.ToExceptionless().FirstCarUserID().Submit();
+                    Logfile.Log("Exception copying GrafanaPlugins: " + ex.ToString());
+                }
+                try
+                {
+                Tools.CopyFilesRecursively(new DirectoryInfo("/etc/teslalogger/git/TeslaLogger/www"), new DirectoryInfo("/var/www/html"));
+                }
+                catch (Exception ex)
+                {
+                    ex.ToExceptionless().FirstCarUserID().Submit();
+                    Logfile.Log("Exception copying www: " + ex.ToString());
+                }
+                try
+                {
+                Tools.CopyFile("/etc/teslalogger/git/TeslaLogger/bin/geofence.csv", "/etc/teslalogger/geofence.csv");
+                    // in the Docker setup Grafana runs in its own container - the provisioning
+                    // folder does not exist inside the teslalogger container, so skip the copy
+                    // instead of throwing (spammed an Exceptionless error on every Docker update)
+                    if (Directory.Exists("/etc/grafana/provisioning/dashboards"))
+                Tools.CopyFile("/etc/teslalogger/git/TeslaLogger/GrafanaConfig/sample.yaml", "/etc/grafana/provisioning/dashboards/sample.yaml");
+                    else
+                        Logfile.Log("sample.yaml not copied: /etc/grafana/provisioning/dashboards does not exist");
+                }
+                catch (Exception ex)
+                {
+                    ex.ToExceptionless().FirstCarUserID().Submit();
+                    Logfile.Log("Exception copying geofence.csv / sample.yaml: " + ex.ToString());
                 }
 
                 try
                 {
+                    // OVMS and sqlschema like in the Docker image
+                    if (Directory.Exists("/etc/teslalogger/git/OVMSLogger/bin/Debug/net8.0"))
+                    {
+                        Tools.CopyFilesRecursively(new DirectoryInfo("/etc/teslalogger/git/OVMSLogger/bin/Debug/net8.0"), new DirectoryInfo("/etc/teslalogger/OVMS"));
+                    }
+                    if (File.Exists("/etc/teslalogger/git/TeslaLogger/sqlschema.sql"))
+                    {
+                        if (!Directory.Exists("/etc/teslalogger/sqlschema"))
+                        {
+                            _ = Directory.CreateDirectory("/etc/teslalogger/sqlschema");
+                        }
+                        Tools.CopyFile("/etc/teslalogger/git/TeslaLogger/sqlschema.sql", "/etc/teslalogger/sqlschema/sqlschema.sql");
+                    }
+                }
+                catch (Exception ex)
+                {
+                    ex.ToExceptionless().FirstCarUserID().Submit();
+                    Logfile.Log("Exception copying OVMS / sqlschema: " + ex.ToString());
+                }
+
+                try
+                {
+                    if (!Directory.Exists("/var/lib/grafana/dashboards"))
+                    {
+                        Directory.CreateDirectory("/var/lib/grafana/dashboards");
+                    }
+
                     if (!File.Exists("/etc/teslalogger/MQTTClient.exe.config"))
                     {
                         Logfile.Log("Copy empty MQTTClient.exe.config file");
@@ -1497,35 +1712,46 @@ PRIMARY KEY(id)
                 // running in TeslaLogger.exe, prepare update in separate process
                 if (Process.GetCurrentProcess().ProcessName.Equals("TeslaLogger") || Process.GetCurrentProcess().ProcessName == "dotnet")
                 {
+                    // save current json of all cars to KVS, protected on its own: a car without
+                    // json yet must not prevent TLUpdate.exe from starting
                     try
                     {
-                        Tools.CopyFile("/etc/teslalogger/git/TeslaLogger/bin/TLUpdate.exe", "/etc/teslalogger/TLUpdate.exe");
-                        Chmod("/etc/teslalogger/TLUpdate.exe", 777); // Set executable permissions
                         foreach (Car car in Car.Allcars)
                         {
                             car.CurrentJSON.ToKVS();
                         }
+                    }
+                    catch (Exception ex)
+                    {
+                        ex.ToExceptionless().FirstCarUserID().Submit();
+                        Logfile.Log("Exception in CurrentJSON.ToKVS: " + ex.ToString());
+                    }
+
+                    currentUpdatePhase = "tlupdate";
+                    try
+                    {
+                        Tools.CopyFile("/etc/teslalogger/git/TeslaLogger/bin/TLUpdate.exe", "/etc/teslalogger/TLUpdate.exe");
+                        Chmod("/etc/teslalogger/TLUpdate.exe", 777); // Set executable permissions
                         ExceptionlessClient.Default.CreateLog("Install", "Update finished!").FirstCarUserID().Submit();
                         await ExceptionlessClient.Default.ProcessQueueAsync();
                         using (Process process = new Process
                         {
                             StartInfo = new ProcessStartInfo
                             {
-                                FileName = "/etc/teslalogger/TLUpdate.exe",
-                                UseShellExecute = false,
-                                RedirectStandardOutput = true,
+                                // Start via shell using nohup so the update process is detached
+                                 FileName = "/bin/bash",
+                                 Arguments = "-c \"nohup /etc/teslalogger/TLUpdate.exe >> /etc/teslalogger/nohup.out 2>&1 &\"",
+                                UseShellExecute = true,
                                 CreateNoWindow = true,
                                 WorkingDirectory = "/etc/teslalogger"
                             }
                         })
                         {
-                            Logfile.Log(" *** starting TLUpdate.exe now ***");
+                            Logfile.Log(" *** starting TLUpdate.exe now (detached, stdout -> /etc/teslalogger/nohup.out) ***");
                             process.Start();
-                            while (!process.StandardOutput.EndOfStream)
-                            {
-                                Logfile.Log(process.StandardOutput.ReadLine());
-                            }
-                            process.WaitForExit();
+                            ReportUpdateStep("tlupdate_started", "ok");
+
+                            Thread.Sleep(5*60*1000); // 5 minutes
                         }
                     }
                     catch (Exception ex)
@@ -1535,6 +1761,43 @@ PRIMARY KEY(id)
                     }
                 }
 
+            }
+        }
+
+        internal static async Task WatchtowerUpdateAsync()
+        {
+            try
+            {
+                Logfile.Log("use Watchtower");
+
+                using var client = new HttpClient();
+                var cts = new CancellationTokenSource(TimeSpan.FromSeconds(WatchtowerTimeoutSeconds));
+                client.DefaultRequestHeaders.Add("Authorization", WatchtowerAuthorizationToken);
+
+                var response = await client.PostAsync("http://watchtower:8080/v1/update", null, cts.Token);
+                var resultContent = await response.Content.ReadAsStringAsync(cts.Token);
+                Logfile.Log("Watchtower update response: " + resultContent);
+
+                if (response.IsSuccessStatusCode)
+                {
+                    Logfile.Log("Watchtower update triggered successfully.");
+                    ExceptionlessClient.Default.CreateLog("Watchtower", "Update OK: " + resultContent).Submit();
+                }
+                else
+                {
+                    Logfile.Log("Watchtower update failed with status code: " + response.StatusCode);
+                    ExceptionlessClient.Default.CreateLog("Watchtower", $"Update failed: [{response.StatusCode}] - {resultContent}", LogLevel.Error).Submit();
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                Logfile.Log("Watchtower update timed out after " + WatchtowerTimeoutSeconds + " seconds");
+                ExceptionlessClient.Default.CreateLog("Watchtower", $"Update timed out after {WatchtowerTimeoutSeconds}s", LogLevel.Error).Submit();
+            }
+            catch (Exception ex)
+            {
+                Logfile.Log("Watchtower update error: " + ex.Message);
+                ex.ToExceptionless().FirstCarUserID().Submit();
             }
         }
 
@@ -1589,7 +1852,29 @@ PRIMARY KEY(id)
             try
             {
                 // https://github.com/KSP-CKAN/CKAN/wiki/SSL-certificate-errors#removing-expired-lets-encrypt-certificates
-                Tools.ExecMono("sed", "-i 's/^mozilla\\/DST_Root_CA_X3.crt$/!mozilla\\/DST_Root_CA_X3.crt/' /etc/ca-certificates.conf");
+                // disable the expired DST_Root_CA_X3 certificate in /etc/ca-certificates.conf
+                // (done in C#: ExecMono runs without a shell, so a sed one-liner with shell
+                // quoting would pass the quotes to sed literally -> "unknown command: `''")
+                const string caconf = "/etc/ca-certificates.conf";
+                if (File.Exists(caconf))
+                {
+                    string[] lines = File.ReadAllLines(caconf);
+                    bool changed = false;
+                    for (int x = 0; x < lines.Length; x++)
+                    {
+                        if (lines[x] == "mozilla/DST_Root_CA_X3.crt")
+                        {
+                            lines[x] = "!mozilla/DST_Root_CA_X3.crt";
+                            changed = true;
+                        }
+                    }
+                    if (changed)
+                    {
+                        File.WriteAllLines(caconf, lines);
+                        Logfile.Log("CertUpdate: disabled expired DST_Root_CA_X3 certificate");
+                    }
+                }
+
                 Tools.ExecMono("update-ca-certificates", "");
                 Tools.ExecMono("cert-sync", "/etc/ssl/certs/ca-certificates.crt");
             }
@@ -1706,8 +1991,8 @@ PRIMARY KEY(id)
                 if (File.Exists(phpinipath))
                 {
                     string phpini = File.ReadAllText(phpinipath);
-                    string newphpini = Regex.Replace(phpini, "(post_max_size\\s*=)(.*)", "$1 150M");
-                    newphpini = Regex.Replace(newphpini, "(upload_max_filesize\\s*=)(.*)", "$1 150M");
+                    string newphpini = Regex.Replace(phpini, "(post_max_size\\s*=)(.*)", "$1 300M");
+                    newphpini = Regex.Replace(newphpini, "(upload_max_filesize\\s*=)(.*)", "$1 300M");
 
                     File.WriteAllText(phpinipath, newphpini);
 
@@ -1941,7 +2226,29 @@ PRIMARY KEY(id)
 
                     List<String> dashboardlinks = new List<String>();
 
-                    Tools.CopyFilesRecursively(new DirectoryInfo("/etc/teslalogger/git/TeslaLogger/Grafana"), new DirectoryInfo("/etc/teslalogger/tmp/Grafana"));
+                    // dashboards depend on the installed Grafana version:
+                    // Grafana 13 uses the new dashboards, everything else (incl. unknown version) uses the old ones
+                    string GrafanaVersion = Tools.GetGrafanaVersion();
+                    // Grafana may not be up yet (in Docker the container, on a Raspberry Pi the
+                    // server after its post-update restart can take up to ~10 minutes)
+                    int retries = 0;
+                    while ((GrafanaVersion == "?" || GrafanaVersion == "NRF" || GrafanaVersion == "CF") && retries < 60)
+                    {
+                        retries++;
+                        Logfile.Log($"Grafana not reachable yet - waiting for version ({retries}/60)");
+                        Thread.Sleep(10000);
+                        GrafanaVersion = Tools.GetGrafanaVersion();
+                    }
+                    Logfile.Log("Grafana version: " + GrafanaVersion);
+
+                    string grafanaDashboardsDir = "/etc/teslalogger/git/TeslaLogger/Grafana";
+                    if (GrafanaVersion.StartsWith("13.", StringComparison.Ordinal)
+                        && Directory.Exists("/etc/teslalogger/git/TeslaLogger/GrafanaDashboards13"))
+                        grafanaDashboardsDir = "/etc/teslalogger/git/TeslaLogger/GrafanaDashboards13";
+
+                    Logfile.Log("Copy dashboards from: " + grafanaDashboardsDir);
+
+                    Tools.CopyFilesRecursively(new DirectoryInfo(grafanaDashboardsDir), new DirectoryInfo("/etc/teslalogger/tmp/Grafana"));
                     // changes to dashboards
                     foreach (string f in Directory.GetFiles("/etc/teslalogger/tmp/Grafana"))
                     {
@@ -1991,7 +2298,7 @@ PRIMARY KEY(id)
                             {
                                 s = s.Replace("Ø °C", "Ø °F");
 
-                                s = s.Replace(" outside_temp_avg", " Round(outside_temp_avg * 9/5 + 32,1) as outside_temp_avg");
+                                s = s.Replace("outside_temp_avg,", "Round(outside_temp_avg * 9/5 + 32,1) as outside_temp_avg,");
                             }
                             else if (f.EndsWith("Verbrauch.json", StringComparison.Ordinal))
                             {
@@ -2040,6 +2347,31 @@ PRIMARY KEY(id)
                             {
                                 s = s.Replace("as avg_outside_temp", "* 9/5 + 32 as avg_outside_temp");
                                 s = s.Replace("Ø °C", "Ø °F");
+                            }
+                            else if (f.EndsWith("Speed and Temperature.json", StringComparison.Ordinal))
+                            {
+                                s = s.Replace("AVG(p.outside_temp/($temperature_step*1.0))", "AVG((p.outside_temp * 9/5 + 32)/($temperature_step*1.0))");
+                                s = s.Replace("ROUND(outside_temp_avg/($temperature_step*1.0))", "ROUND((outside_temp_avg * 9/5 + 32)/($temperature_step*1.0))");
+                                s = s.Replace("AVG(outside_temp_avg) AS temperature", "AVG(outside_temp_avg * 9/5 + 32) AS temperature");
+                                s = s.Replace("celsius", "fahrenheit");
+
+                                s = s.Replace("\"min\": -25", "\"min\": -13");
+                                s = s.Replace("\"max\": 35", "\"max\": 95");
+
+                                // color by temperature thresholds -> fahrenheit
+                                s = s.Replace("\"color\": \"#3a63fe\",\n                \"value\": -25", "\"color\": \"#3a63fe\",\n                \"value\": -13");
+                                s = s.Replace("\"color\": \"#2c77f6\",\n                \"value\": -20", "\"color\": \"#2c77f6\",\n                \"value\": -4");
+                                s = s.Replace("\"color\": \"#3b88e9\",\n                \"value\": -15", "\"color\": \"#3b88e9\",\n                \"value\": 5");
+                                s = s.Replace("\"color\": \"#5696da\",\n                \"value\": -10", "\"color\": \"#5696da\",\n                \"value\": 14");
+                                s = s.Replace("\"color\": \"#76a1c9\",\n                \"value\": -5", "\"color\": \"#76a1c9\",\n                \"value\": 23");
+                                s = s.Replace("\"color\": \"#9facb0\",\n                \"value\": 0", "\"color\": \"#9facb0\",\n                \"value\": 32");
+                                s = s.Replace("\"color\": \"#c3b584\",\n                \"value\": 5", "\"color\": \"#c3b584\",\n                \"value\": 41");
+                                s = s.Replace("\"color\": \"#c09945\",\n                \"value\": 10", "\"color\": \"#c09945\",\n                \"value\": 50");
+                                s = s.Replace("\"color\": \"#bd8533\",\n                \"value\": 15", "\"color\": \"#bd8533\",\n                \"value\": 59");
+                                s = s.Replace("\"color\": \"#bb7025\",\n                \"value\": 20", "\"color\": \"#bb7025\",\n                \"value\": 68");
+                                s = s.Replace("\"color\": \"#b8591b\",\n                \"value\": 25", "\"color\": \"#b8591b\",\n                \"value\": 77");
+                                s = s.Replace("\"color\": \"#b53f18\",\n                \"value\": 30", "\"color\": \"#b53f18\",\n                \"value\": 86");
+                                s = s.Replace("\"color\": \"#b01919\",\n                \"value\": 35", "\"color\": \"#b01919\",\n                \"value\": 95");
                             }
                         }
 
@@ -2208,6 +2540,72 @@ PRIMARY KEY(id)
                                 s = s.Replace("AS avg_km_diff", "/ 1.609344 AS avg_km_diff");
                                 s = s.Replace("AS avg_kmh", "/ 1.609344 AS avg_kmh");
                                 s = s.Replace("AS avg_consumption_kWh_100km", "* 16.09344 AS avg_consumption_kWh_100km");
+                            }
+                            else if (f.EndsWith("Speed and Temperature.json", StringComparison.Ordinal))
+                            {
+                                // speed bins -> mph (CASE ratio converted completely, the >= 75 threshold stays km/h)
+                                s = s.Replace("CASE WHEN p.speed >= 75 THEN (p.power/1.35962)*(ROUND(p.speed/($speed_step*1.0))*$speed_step/p.speed) ELSE p.power/1.35962 END AS power",
+                                    "CASE WHEN p.speed >= 75 THEN (p.power/1.35962)*(ROUND((p.speed / 1.609344)/($speed_step*1.0))*$speed_step/(p.speed / 1.609344)) ELSE p.power/1.35962 END AS power");
+                                s = s.Replace("ROUND(p.speed/($speed_step*1.0))*$speed_step AS speed", "ROUND((p.speed / 1.609344)/($speed_step*1.0))*$speed_step AS speed");
+
+                                s = s.Replace("km_diff BETWEEN 1 AND 10", "km_diff / 1.609344 BETWEEN 1 AND 10");
+                                s = s.Replace("km_diff > 20", "km_diff / 1.609344 > 20");
+                                s = s.Replace("AVG(avg_consumption_kWh_100km) AS", "AVG(avg_consumption_kWh_100km) * 1.609344 AS");
+                                s = s.Replace("avg_consumption_kWh_100km AS consumption", "avg_consumption_kWh_100km * 1.609344 AS consumption");
+                                s = s.Replace("avg_consumption_kWh_100km < 100", "avg_consumption_kWh_100km < 160");
+
+                                s = s.Replace("velocitykmh", "velocitymph");
+                                s = s.Replace("lengthkm", "lengthmi");
+                                s = s.Replace("\"kWh/100 km\"", "\"kWh/100 mi\"");
+                                s = s.Replace("[kWh/100km]", "[kWh/100mi]");
+                                s = s.Replace("Temperatur [km]", "Temperatur [mi]");
+                                s = s.Replace("(1-10 km)", "(1-10 mi)");
+                                s = s.Replace("(> 20 km)", "(> 20 mi)");
+                                s = s.Replace("\"axisSoftMax\": 30", "\"axisSoftMax\": 48");
+
+                                // range color thresholds km -> mi
+                                s = s.Replace("\"color\": \"#7a0056\",\n                \"value\": 10", "\"color\": \"#7a0056\",\n                \"value\": 6");
+                                s = s.Replace("\"color\": \"#85004a\",\n                \"value\": 140", "\"color\": \"#85004a\",\n                \"value\": 87");
+                                s = s.Replace("\"color\": \"#8f003f\",\n                \"value\": 175", "\"color\": \"#8f003f\",\n                \"value\": 109");
+                                s = s.Replace("\"color\": \"#990032\",\n                \"value\": 200", "\"color\": \"#990032\",\n                \"value\": 124");
+                                s = s.Replace("\"color\": \"#9d0223\",\n                \"value\": 215", "\"color\": \"#9d0223\",\n                \"value\": 134");
+                                s = s.Replace("\"color\": \"#9d2312\",\n                \"value\": 230", "\"color\": \"#9d2312\",\n                \"value\": 143");
+                                s = s.Replace("\"color\": \"#a13908\",\n                \"value\": 245", "\"color\": \"#a13908\",\n                \"value\": 152");
+                                s = s.Replace("\"color\": \"#a34b00\",\n                \"value\": 255", "\"color\": \"#a34b00\",\n                \"value\": 158");
+                                s = s.Replace("\"color\": \"#a45c00\",\n                \"value\": 265", "\"color\": \"#a45c00\",\n                \"value\": 165");
+                                s = s.Replace("\"color\": \"#a46c00\",\n                \"value\": 280", "\"color\": \"#a46c00\",\n                \"value\": 174");
+                                s = s.Replace("\"color\": \"#a27c00\",\n                \"value\": 295", "\"color\": \"#a27c00\",\n                \"value\": 183");
+                                s = s.Replace("\"color\": \"#a08b00\",\n                \"value\": 310", "\"color\": \"#a08b00\",\n                \"value\": 193");
+                                s = s.Replace("\"color\": \"#9c9a12\",\n                \"value\": 330", "\"color\": \"#9c9a12\",\n                \"value\": 205");
+                                s = s.Replace("\"color\": \"#919a10\",\n                \"value\": 350", "\"color\": \"#919a10\",\n                \"value\": 217");
+                                s = s.Replace("\"color\": \"#859c12\",\n                \"value\": 370", "\"color\": \"#859c12\",\n                \"value\": 230");
+                                s = s.Replace("\"color\": \"#799d15\",\n                \"value\": 400", "\"color\": \"#799d15\",\n                \"value\": 249");
+                                s = s.Replace("\"color\": \"#6b9d1a\",\n                \"value\": 430", "\"color\": \"#6b9d1a\",\n                \"value\": 267");
+                                s = s.Replace("\"color\": \"#5d9e21\",\n                \"value\": 470", "\"color\": \"#5d9e21\",\n                \"value\": 292");
+                                s = s.Replace("\"color\": \"#4d9e28\",\n                \"value\": 510", "\"color\": \"#4d9e28\",\n                \"value\": 317");
+                                s = s.Replace("\"color\": \"#399e2f\",\n                \"value\": 1000", "\"color\": \"#399e2f\",\n                \"value\": 621");
+
+                                // consumption color thresholds kWh/100km -> kWh/100mi
+                                s = s.Replace("\"color\": \"#399e2f\",\n                \"value\": 5", "\"color\": \"#399e2f\",\n                \"value\": 8");
+                                s = s.Replace("\"color\": \"#4d9e28\",\n                \"value\": 11", "\"color\": \"#4d9e28\",\n                \"value\": 18");
+                                s = s.Replace("\"color\": \"#5d9e21\",\n                \"value\": 12", "\"color\": \"#5d9e21\",\n                \"value\": 19");
+                                s = s.Replace("\"color\": \"#6b9d1a\",\n                \"value\": 13", "\"color\": \"#6b9d1a\",\n                \"value\": 21");
+                                s = s.Replace("\"color\": \"#799d15\",\n                \"value\": 14", "\"color\": \"#799d15\",\n                \"value\": 23");
+                                s = s.Replace("\"color\": \"#859c12\",\n                \"value\": 15", "\"color\": \"#859c12\",\n                \"value\": 24");
+                                s = s.Replace("\"color\": \"#919a10\",\n                \"value\": 16", "\"color\": \"#919a10\",\n                \"value\": 26");
+                                s = s.Replace("\"color\": \"#9c9a12\",\n                \"value\": 17", "\"color\": \"#9c9a12\",\n                \"value\": 27");
+                                s = s.Replace("\"color\": \"#a08b00\",\n                \"value\": 18", "\"color\": \"#a08b00\",\n                \"value\": 29");
+                                s = s.Replace("\"color\": \"#a27c00\",\n                \"value\": 19", "\"color\": \"#a27c00\",\n                \"value\": 31");
+                                s = s.Replace("\"color\": \"#a46c00\",\n                \"value\": 20", "\"color\": \"#a46c00\",\n                \"value\": 32");
+                                s = s.Replace("\"color\": \"#a45c00\",\n                \"value\": 21", "\"color\": \"#a45c00\",\n                \"value\": 34");
+                                s = s.Replace("\"color\": \"#a34b00\",\n                \"value\": 22", "\"color\": \"#a34b00\",\n                \"value\": 35");
+                                s = s.Replace("\"color\": \"#a13908\",\n                \"value\": 23", "\"color\": \"#a13908\",\n                \"value\": 37");
+                                s = s.Replace("\"color\": \"#9d2312\",\n                \"value\": 24", "\"color\": \"#9d2312\",\n                \"value\": 39");
+                                s = s.Replace("\"color\": \"#9d0223\",\n                \"value\": 26", "\"color\": \"#9d0223\",\n                \"value\": 42");
+                                s = s.Replace("\"color\": \"#990032\",\n                \"value\": 28", "\"color\": \"#990032\",\n                \"value\": 45");
+                                s = s.Replace("\"color\": \"#8f003f\",\n                \"value\": 32", "\"color\": \"#8f003f\",\n                \"value\": 51");
+                                s = s.Replace("\"color\": \"#85004a\",\n                \"value\": 40", "\"color\": \"#85004a\",\n                \"value\": 64");
+                                s = s.Replace("\"color\": \"#7a0056\",\n                \"value\": 50", "\"color\": \"#7a0056\",\n                \"value\": 80");
                             }
                         }
 
@@ -2467,6 +2865,39 @@ PRIMARY KEY(id)
                                     "Fehler", "Häufigkeit"
                                 }, dictLanguage, true);
                             }
+                            else if (f.EndsWith("Speed and Temperature.json", StringComparison.Ordinal))
+                            {
+                                s = ReplaceTitleTag(s, "Geschwindigkeit und Temperatur", dictLanguage);
+                                s = ReplaceLanguageTags(s, new string[] {
+                                    "Verbrauchsdaten",
+                                    "Rohdaten aller Panels: Verbrauch pro Geschwindigkeits- und Temperaturintervall, geschätzte Reichweite und Anteil der gefahrenen Strecke.",
+                                    "Geschwindigkeits- und Temperaturstatistik",
+                                    "Verbrauch bei Geschwindigkeit und Temperatur [kWh/100km]",
+                                    "Verbrauch bei Geschwindigkeit und Temperatur [kWh/100mi]",
+                                    "Reichweite bei Geschwindigkeit und Temperatur [km]",
+                                    "Reichweite bei Geschwindigkeit und Temperatur [mi]",
+                                    "Reichweite basierend auf der aus den letzten Ladevorgängen geschätzten Batteriekapazität.",
+                                    "Anteil der gefahrenen Strecke bei Geschwindigkeit und Temperatur [%]",
+                                    "Verbrauch bei Temperatur",
+                                    "Reichweite bei Temperatur",
+                                    "Statistik zur gefahrenen Strecke",
+                                    "Anteil der gefahrenen Strecke bei Temperatur",
+                                    "Anteil der gefahrenen Strecke bei Geschwindigkeit",
+                                    "Weitere Statistiken",
+                                    "Verbrauch von Kurz- und Langstrecken bei Temperatur",
+                                    "Kurzstrecke (1-10 km)",
+                                    "Kurzstrecke (1-10 mi)",
+                                    "Langstrecke (> 20 km)",
+                                    "Langstrecke (> 20 mi)",
+                                    "Verbrauch und Temperatur nach Datum",
+                                    "Temperatur",
+                                    "Verwendete Datenpunkte",
+                                    "Mindest-Samples",
+                                    "Geschwindigkeitsschritt",
+                                    "Temperaturschritt",
+                                    "Geschw./Temp."
+                                }, dictLanguage, true);
+                            }
                             else
                             {
                                 Logfile.Log("Title of " + f + " not translated!");
@@ -2522,6 +2953,19 @@ PRIMARY KEY(id)
 
                     Tools.CopyFilesRecursively(new DirectoryInfo("/etc/teslalogger/tmp/Grafana"), new DirectoryInfo("/var/lib/grafana/dashboards"));
 
+                    // Grafana 13: the copy above only overwrites files, dashboards that were
+                    // removed from the repository stay provisioned on existing installations -
+                    // delete them here. "Speed Consumption" was replaced by "Speed and Temperature".
+                    if (grafanaDashboardsDir.EndsWith("GrafanaDashboards13", StringComparison.Ordinal))
+                    {
+                        string obsoleteDashboard = "/var/lib/grafana/dashboards/Speed Consumption.json";
+                        if (File.Exists(obsoleteDashboard))
+                        {
+                            File.Delete(obsoleteDashboard);
+                            Logfile.Log("deleted obsolete dashboard " + obsoleteDashboard);
+                        }
+                    }
+
                     if (!Tools.IsDocker())
                     {
                         Tools.ExecMono("grafana-cli", "admin data-migration encrypt-datasource-passwords");
@@ -2563,31 +3007,50 @@ PRIMARY KEY(id)
 
         private static void UpdateGrafanaVersion()
         {
-            string newversion = "10.0.1";
+            string newversion = "13.2.4";
+            string buildid = "38252365904";
+            // Raspberry Pi 3 / Pi 4 run 32-bit OS (armhf) -> ARMv7 package
+            string arch = "arm-7";
 
             string GrafanaVersion = Tools.GetGrafanaVersion();
 
-            if (GrafanaVersion == "5.5.0-d3b39f39pre1" 
-                || GrafanaVersion == "6.3.5" 
-                || GrafanaVersion == "6.7.3" 
-                || GrafanaVersion == "7.2.0" 
-                || GrafanaVersion == "8.3.1" 
+            if (GrafanaVersion == "5.5.0-d3b39f39pre1"
+                || GrafanaVersion == "6.3.5"
+                || GrafanaVersion == "6.7.3"
+                || GrafanaVersion == "7.2.0"
+                || GrafanaVersion == "8.3.1"
                 || GrafanaVersion == "8.3.2"
                 || GrafanaVersion == "8.5.22"
+                || GrafanaVersion == "10.0.1"
+                || GrafanaVersion == "13.2.3"
                 )
             {
-                Thread threadGrafanaUpdate = new Thread(() =>
+                if (!Tools.GetOsRelease().Contains("buster"))
                 {
-                    string GrafanaFilename = $"grafana_{newversion}_armhf.deb";
+                    Logfile.Log("Grafana update suspended because of old OS:" + Tools.GetOsRelease());
+                    ExceptionlessClient.Default.CreateFeatureUsage("Grafana update suspended").FirstCarUserID().Submit();
+                    return;
+                }
+
+                // Runs synchronously (no fire-and-forget thread): the caller must not run
+                // grafana-cli / restart against the SQLite DB while the package is still
+                // being installed, otherwise several writers hit grafana.db at once
+                // ("database is locked") and a migration can be left half-applied.
+                string GrafanaFilename = $"grafana_{newversion}_{buildid}_linux_{arch}.deb";
 
                     Logfile.Log($"upgrade Grafana to {newversion}!");
+
+                // Stop Grafana before touching the package so the old server (holding the
+                // SQLite grafana.db) is not running while dpkg installs the new one.
+                if (!Tools.IsDocker())
+                    StopGrafanaServerForUpdate();
 
                     if (File.Exists(GrafanaFilename))
                         File.Delete(GrafanaFilename);
 
                     // use internal downloader
-                    string grafanaUrl = "https://dl.grafana.com/oss/release/grafana_" + newversion + "_armhf.deb";
-                    string grafanaFile = $"grafana_{newversion}_armhf.deb";
+                string grafanaUrl = $"https://dl.grafana.com/grafana/release/{newversion}/grafana_{newversion}_{buildid}_linux_{arch}.deb";
+                string grafanaFile = GrafanaFilename;
                     if (!Tools.DownloadToFile(grafanaUrl, grafanaFile, 300, true).Result)
                     {
                         // fallback to wget
@@ -2602,18 +3065,43 @@ PRIMARY KEY(id)
                         if (GrafanaVersion == "6.7.3") // first Raspberry PI4 install
                             Tools.ExecMono("dpkg", "-r grafana-rpi");
 
-                        Tools.ExecMono("dpkg", $"-i --force-overwrite grafana_{newversion}_armhf.deb");
+                    Tools.ExecMono("dpkg", $"-i --force-overwrite {GrafanaFilename}");
                     }
 
                     Logfile.Log("upgrade Grafana DONE!");
 
+                // dpkg's postinst starts the new server, which runs the DB migrations.
+                // Stop it again so grafana-cli below runs on a free (not locked) DB and
+                // exactly one start happens at the end of the update.
+                if (!Tools.IsDocker())
+                    StopGrafanaServerForUpdate();
+
                     Tools.CopyFilesRecursively(new DirectoryInfo("/etc/teslalogger/git/TeslaLogger/GrafanaPlugins"), new DirectoryInfo("/var/lib/grafana/plugins"));
-                })
-                {
-                    Name = "GrafanaUpdate"
-                };
-                threadGrafanaUpdate.Start();
             }
+        }
+
+        // Stop the Grafana service and make sure no grafana server process is left, so the
+        // SQLite DB is never accessed by more than one process during the update.
+        private static void StopGrafanaServerForUpdate()
+                {
+            Logfile.Log("Stopping Grafana for update");
+            Tools.ExecMono("service", "grafana-server stop");
+
+            // Safety net: kill a stray server binary a clean service stop did not reach
+            // (e.g. an un-versioned grafana binary started outside the service).
+            // -x matches the process name "grafana" only, not "grafana-cli".
+            Tools.ExecMono("pkill", "-9 -x grafana");
+
+            // Wait until the server process is really gone (max ~30s) before touching the DB.
+            for (int i = 0; i < 30; i++)
+            {
+                string running = Tools.ExecMono("pgrep", "-x grafana", false);
+                if (string.IsNullOrWhiteSpace(running))
+                    break;
+                Thread.Sleep(1000);
+            }
+
+            Logfile.Log("Grafana stopped for update");
         }
 
         internal static string AllowUnsignedPlugins(string path, bool overwrite)
@@ -2716,13 +3204,54 @@ PRIMARY KEY(id)
         {
             try
             {
-                if (name == null || name.Length == 0)
+                if (name == null || name.Length == 0 || id == null || id.Length == 0)
                     return s;
 
-                Regex regexAlias = new Regex("(templating.*\\\"text\\\":\\s\\\")(\\\".*?value\\\":\\s\\\")(.*?)(\\\")(.*?display_name)(.*?label\\\":\\s\\\")(.*?)(\\\")", RegexOptions.Singleline | RegexOptions.Multiline);
-                var m = regexAlias.Match(s);
-                string ret = regexAlias.Replace(s, "${1}" + name + "${2}" + id + "${4}${5}${6}" + carLabel + "${8}");
-                return ret;
+                JObject j = JObject.Parse(s);
+
+                JToken list = j.SelectToken("templating.list");
+                if (!(list is JArray))
+                    return s;
+
+                bool changed = false;
+                foreach (JToken token in list)
+                {
+                    if (!(token is JObject variable) || variable["name"]?.Value<string>() != "Car")
+                        continue;
+
+                    // variables with an "All" option (e.g. "Trip Top Destinations") keep "All" as default
+                    if (variable["includeAll"]?.Value<bool?>() == true)
+                        continue;
+
+                    JObject current = variable["current"] as JObject;
+                    if (current == null)
+                    {
+                        current = new JObject();
+                        variable["current"] = current;
+                    }
+
+                    // keep the existing shape (single value or array, e.g. for multi select variables)
+                    if (current["text"] is JArray || current["value"] is JArray)
+                    {
+                        current["text"] = new JArray(name);
+                        current["value"] = new JArray(id);
+                    }
+                    else
+                    {
+                        current["text"] = name;
+                        current["value"] = id;
+                    }
+
+                    if (carLabel != null && carLabel.Length > 0)
+                        variable["label"] = carLabel;
+
+                    changed = true;
+                }
+
+                if (!changed)
+                    return s;
+
+                return j.ToString(Formatting.Indented);
             }
             catch (Exception ex)
             {
@@ -2925,7 +3454,8 @@ PRIMARY KEY(id)
 
         public static void CheckForNewVersion()
         {
-            lock (lastTeslaLoggerVersionCheckObj)
+            lastTeslaLoggerVersionCheckObj.Wait();
+            try
             {
                 try
                 {
@@ -3003,6 +3533,10 @@ PRIMARY KEY(id)
                     ex.ToExceptionless().FirstCarUserID().Submit();
                     Logfile.Log(ex.ToString());
                 }
+            }
+            finally
+            {
+                lastTeslaLoggerVersionCheckObj.Release();
             }
         }
 
