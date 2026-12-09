@@ -205,33 +205,33 @@ namespace TeslaLogger
 
                 Log("CheckUseTaskerToken");
 
-                    DateTime start = DateTime.UtcNow;
+                DateTime start = DateTime.UtcNow;
                 reply = GetHttpClientTasker().GetStringAsync("https://teslalogger.de/tasker_date.php?t=" + car.TaskerHash).GetAwaiter().GetResult();
-                    _ = DBHelper.AddMothershipDataToDBAsync("tasker_date.php", start, 200, car.CarInDB);
+                _ = DBHelper.AddMothershipDataToDBAsync("tasker_date.php", start, 200, car.CarInDB);
 
-                    if (reply.Contains("not found") || reply.Contains("never!"))
-                    {
-                        Log("LastTaskerToken not found - Stop using fast TaskerToken request! Reply: " + reply);
-                        car.UseTaskerToken = false;
-                        return;
-                    }
+                if (reply.Contains("not found") || reply.Contains("never!"))
+                {
+                    Log("LastTaskerToken not found - Stop using fast TaskerToken request! Reply: " + reply);
+                    car.UseTaskerToken = false;
+                    return;
+                }
 
-                    DateTime dt = DateTime.Parse(reply, Tools.ciEnUS);
-                    var ts = DateTime.Now - dt;
-                    if (ts.TotalDays > 2)
+                DateTime dt = DateTime.Parse(reply, Tools.ciEnUS);
+                var ts = DateTime.Now - dt;
+                if (ts.TotalDays > 2)
+                {
+                    Log("LastTaskerToken: " + reply + " Stop using fast TaskerToken request!");
+                    car.UseTaskerToken = false;
+                }
+                else
+                {
+                    if (!car.UseTaskerToken)
                     {
-                        Log("LastTaskerToken: " + reply + " Stop using fast TaskerToken request!");
-                        car.UseTaskerToken = false;
-                    }
-                    else
-                    {
-                        if (!car.UseTaskerToken)
-                        {
-                            Log("LastTaskerToken: " + reply + " Start using fast TaskerToken request!");
-                            car.UseTaskerToken = true;
-                        }
+                        Log("LastTaskerToken: " + reply + " Start using fast TaskerToken request!");
+                        car.UseTaskerToken = true;
                     }
                 }
+            }
             catch (Exception ex)
             {
                 reply = reply ?? "NULL";
@@ -241,23 +241,23 @@ namespace TeslaLogger
                     car.CreateExceptionlessClient(ex).AddObject(reply, "Reply").Submit();
             }
 
-        HttpClient GetHttpClientTasker()
-        {
-            httpClientLock.Wait();
-            try
+            HttpClient GetHttpClientTasker()
             {
-                if (httpClientTasker == null)
+                httpClientLock.Wait();
+                try
                 {
-                    httpClientTasker = new HttpClient();
-                    httpClientTasker.Timeout = TimeSpan.FromSeconds(30);
+                    if (httpClientTasker == null)
+                    {
+                        httpClientTasker = new HttpClient();
+                        httpClientTasker.Timeout = TimeSpan.FromSeconds(30);
+                    }
+                    return httpClientTasker;
                 }
-                return httpClientTasker;
+                finally
+                {
+                    httpClientLock.Release();
+                }
             }
-            finally
-            {
-                httpClientLock.Release();
-            }
-        }
         }
 
         internal string GetLastShiftState()
@@ -289,11 +289,11 @@ namespace TeslaLogger
 
                 if (ts.TotalDays < 8)
                 { */
-                    Tesla_token = car.Tesla_Token;
-                    lastTokenRefresh = car.Tesla_Token_Expire;
+                Tesla_token = car.Tesla_Token;
+                lastTokenRefresh = car.Tesla_Token_Expire;
 
-                    Log("Restore Token OK. Valid: " + car.Tesla_Token_Expire.ToString(Tools.ciEnUS));
-                    return true;
+                Log("Restore Token OK. Valid: " + car.Tesla_Token_Expire.ToString(Tools.ciEnUS));
+                return true;
 
                 /*
                 }
@@ -535,10 +535,10 @@ namespace TeslaLogger
 
                             if (jsonResult.ContainsKey("expires_in"))
                             {
-                            var actualExpiry = DateTime.UtcNow.AddSeconds((int)(jsonResult["expires_in"]));
-                            nextTeslaTokenFromRefreshToken = actualExpiry.AddMinutes(-20);
+                                var actualExpiry = DateTime.UtcNow.AddSeconds((int)(jsonResult["expires_in"]));
+                                nextTeslaTokenFromRefreshToken = actualExpiry.AddMinutes(-20);
 
-                            Log("access token expires: " + actualExpiry.ToLocalTime());
+                                Log("access token expires: " + actualExpiry.ToLocalTime());
                             }
 
                             SetNewAccessToken(Token);
@@ -593,7 +593,7 @@ namespace TeslaLogger
             try
             {
                 _ = IsOnlineAsync(true).Result; // get new Tesla_Streamingtoken;
-                                           // restart streaming thread with new token
+                                                // restart streaming thread with new token
                 RestartStreamThreadWithTask();
             }
             catch (Exception ex)
@@ -678,98 +678,98 @@ namespace TeslaLogger
         {
             for (int retry = 0; retry < 5; retry++)
             {
-            try
-            {
-                var ts = DateTime.UtcNow - lastRefreshToken;
-                if (ts.TotalMinutes < 5)
+                try
                 {
-                    car.Log("ERROR: Refresh Token Spam!!!");
-                    return "";
-                }
+                    var ts = DateTime.UtcNow - lastRefreshToken;
+                    if (ts.TotalMinutes < 5)
+                    {
+                        car.Log("ERROR: Refresh Token Spam!!!");
+                        return "";
+                    }
 
 
-                Log("Update Access Token From Refresh Token - FleetAPI!");
-                if (String.IsNullOrEmpty(refresh_token))
+                    Log("Update Access Token From Refresh Token - FleetAPI!");
+                    if (String.IsNullOrEmpty(refresh_token))
+                    {
+                        car.Log("No Refresh Token");
+                        return "";
+                    }
+
+                    using (var formContent = new FormUrlEncodedContent(new[]
                 {
-                    car.Log("No Refresh Token");
-                    return "";
-                }
-
-                using (var formContent = new FormUrlEncodedContent(new[]
-            {
                 new KeyValuePair<string, string>("refresh_token", refresh_token),
                 new KeyValuePair<string, string>("taskertoken", car.TaskerHash),
                 new KeyValuePair<string, string>("vin", car.Vin),
             }))
-                {
+                    {
                         car.Log($"Requesting new access token from URL {ApplicationSettings.Default.RefreshTokenURL}...");
                         var response = httpclient_teslalogger_de.PostAsync(new Uri(ApplicationSettings.Default.RefreshTokenURL), formContent).Result;
-                    string result = response.Content.ReadAsStringAsync().Result;
+                        string result = response.Content.ReadAsStringAsync().Result;
                         lastRefreshToken = DateTime.UtcNow;
-                    if (response.IsSuccessStatusCode)
-                    {
-                        if (result.Contains("User revoked consent"))
-                            car.CreateExeptionlessLog("User revoked consent", "Teslalogger won't work anymore!", LogLevel.Warn).Submit();
-
-                        if (result.Contains("\"error\""))
+                        if (response.IsSuccessStatusCode)
                         {
-                            string error = result;
+                            if (result.Contains("User revoked consent"))
+                                car.CreateExeptionlessLog("User revoked consent", "Teslalogger won't work anymore!", LogLevel.Warn).Submit();
 
-                            try
+                            if (result.Contains("\"error\""))
                             {
-                                dynamic j2 = JsonConvert.DeserializeObject(result);
-                                error = j2["error"];
-                            }
-                            catch (Exception)
-                            { }
+                                string error = result;
 
-                            car.CreateExeptionlessLog("UpdateTeslaTokenFromRefreshTokenFromFleetAPI", error, LogLevel.Error)
+                                try
+                                {
+                                    dynamic j2 = JsonConvert.DeserializeObject(result);
+                                    error = j2["error"];
+                                }
+                                catch (Exception)
+                                { }
+
+                                car.CreateExeptionlessLog("UpdateTeslaTokenFromRefreshTokenFromFleetAPI", error, LogLevel.Error)
+                                    .AddObject(result, "Result Content")
+                                    .Submit();
+                                car.Log(result);
+                                Thread.Sleep(30000);
+                                return "";
+                            }
+
+                            dynamic jsonResult = JsonConvert.DeserializeObject(result);
+                            if (jsonResult.ContainsKey("expires_in"))
+                            {
+                                var actualExpiry = DateTime.UtcNow.AddSeconds((int)(jsonResult["expires_in"]));
+                                nextTeslaTokenFromRefreshToken = actualExpiry.AddMinutes(-20);
+
+                                Log("access token expires: " + actualExpiry.ToLocalTime());
+                            }
+                            string access_token = jsonResult["access_token"];
+
+                            string new_refresh_token = jsonResult["refresh_token"];
+                            CheckNewRefreshToken(refresh_token, new_refresh_token);
+
+                            SetNewAccessToken(access_token);
+                            return access_token;
+                        }
+                        else
+                        {
+                            car.CreateExeptionlessLog("UpdateTeslaTokenFromRefreshTokenFromFleetAPI", response.StatusCode.ToString(), LogLevel.Error)
                                 .AddObject(result, "Result Content")
                                 .Submit();
-                            car.Log(result);
+
+                            Log("Error getting Access Token from Refreh Token: " + (int)response.StatusCode + " / " + response.StatusCode.ToString());
                             Thread.Sleep(30000);
                             return "";
                         }
-
-                        dynamic jsonResult = JsonConvert.DeserializeObject(result);
-                        if (jsonResult.ContainsKey("expires_in"))
-                        {
-                            var actualExpiry = DateTime.UtcNow.AddSeconds((int)(jsonResult["expires_in"]));
-                            nextTeslaTokenFromRefreshToken = actualExpiry.AddMinutes(-20);
-
-                            Log("access token expires: " + actualExpiry.ToLocalTime());
-                        }
-                        string access_token = jsonResult["access_token"];
-
-                        string new_refresh_token = jsonResult["refresh_token"];
-                        CheckNewRefreshToken(refresh_token, new_refresh_token);
-
-                        SetNewAccessToken(access_token);
-                        return access_token;
-                    }
-                    else
-                    {
-                        car.CreateExeptionlessLog("UpdateTeslaTokenFromRefreshTokenFromFleetAPI", response.StatusCode.ToString(), LogLevel.Error)
-                            .AddObject(result, "Result Content")
-                            .Submit();
-
-                        Log("Error getting Access Token from Refreh Token: " + (int)response.StatusCode + " / " + response.StatusCode.ToString());
-                        Thread.Sleep(30000);
-                        return "";
                     }
                 }
-            }
-            catch (ThreadAbortException)
-            {
-                System.Diagnostics.Debug.WriteLine("Thread Stop!");
-            }
-            catch (Exception ex)
-            {
+                catch (ThreadAbortException)
+                {
+                    System.Diagnostics.Debug.WriteLine("Thread Stop!");
+                }
+                catch (Exception ex)
+                {
                     car.Log("UpdateTeslaTokenFromRefreshTokenFromFleetAPI exception:\n" + ex.ToString() + $"\n ---> retrying {retry}/5");
-                car.CreateExceptionlessClient(ex).MarkAsCritical().Submit();
-                ExceptionlessClient.Default.ProcessQueueAsync();
-                Thread.Sleep(30000);
-            }
+                    car.CreateExceptionlessClient(ex).MarkAsCritical().Submit();
+                    ExceptionlessClient.Default.ProcessQueueAsync();
+                    Thread.Sleep(30000);
+                }
             }
 
             return "";
@@ -981,7 +981,7 @@ namespace TeslaLogger
             }, CancellationToken.None, TaskCreationOptions.DenyChildAttach, TaskScheduler.Default);
         }
 
-       
+
         private string lastCharging_State = "";
 
         public void ResetLastChargingState()
@@ -2139,7 +2139,7 @@ namespace TeslaLogger
         public void UpdateEfficiency()
         {
             //string eff = "0.190052356";
-            
+
             Tools.VINDecoder(car.Vin, out int year, out string vinCarType, out bool AWD, out bool MIC, out string battery, out string motor, out bool MIG);
 
             if (car.CarType == "model3" || vinCarType == "Model 3")
@@ -2472,10 +2472,10 @@ namespace TeslaLogger
                             WriteCarSettings("0.148", "Y LR AWD (MIG 2026+)"); //LG 5M M53 85kWh
                         }
                         else
-                    {
+                        {
                             WriteCarSettings("0.148", "Y LR AWD (MIG)");  //LG 5L M50F 79kWh
-                        return;
-                    }
+                            return;
+                        }
                     else
                     {
                         WriteCarSettings("0.148", "Y LR AWD (US)");
@@ -2611,36 +2611,36 @@ namespace TeslaLogger
                 }
                 else
                 {
-                if (car.TrimBadging == "PURE")
-                {
-                    if (year == 2025)
-                        WriteCarSettings("0.119", "Lucid Air PURE 2025");
+                    if (car.TrimBadging == "PURE")
+                    {
+                        if (year == 2025)
+                            WriteCarSettings("0.119", "Lucid Air PURE 2025");
+                        else
+                            WriteCarSettings("0.134", "Lucid Air PURE");
+                        return;
+                    }
+                    else if (car.TrimBadging == "TOURING")
+                    {
+                        WriteCarSettings("0.134", "Lucid Air TOURING");
+                        return;
+                    }
+                    else if (car.TrimBadging == "GRAND TOURING")
+                    {
+                        WriteCarSettings("0.134", "Lucid Air GRAND TOURING");
+                        return;
+                    }
+                    else if (car.TrimBadging == "DREAM EDITION")
+                    {
+                        WriteCarSettings("0.134", "Lucid Air DREAM EDITION");
+                        return;
+                    }
                     else
-                        WriteCarSettings("0.134", "Lucid Air PURE");
-                    return;
-                }
-                else if (car.TrimBadging == "TOURING")
-                {
-                    WriteCarSettings("0.134", "Lucid Air TOURING");
-                    return;
-                }
-                else if (car.TrimBadging == "GRAND TOURING")
-                {
-                    WriteCarSettings("0.134", "Lucid Air GRAND TOURING");
-                    return;
-                }
-                else if (car.TrimBadging == "DREAM EDITION")
-                {
-                    WriteCarSettings("0.134", "Lucid Air DREAM EDITION");
-                    return;
-                }
-                else
-                {
-                    car.WhTR = 134;
-                    car.WriteSettings();
+                    {
+                        car.WhTR = 134;
+                        car.WriteSettings();
+                    }
                 }
             }
-        }
         }
 
         private void WriteCarSettings(string eff, string ModelName)
@@ -3301,8 +3301,7 @@ namespace TeslaLogger
                     car.DbHelper.InsertPosAsync(v[0], latitude, longitude, ispeed, dpower, dodometer_km, ideal_battery_range_km, battery_range_km, isoc, inside_temp, outside_temp, String.Empty).Wait();
                 }
             }
-            if (int.TryParse(heading, out int iheading))
-            {  // heading in degrees
+            if (int.TryParse(heading, out int iheading)) {  // heading in degrees
                 car.CurrentJSON.heading = iheading;
             }
         }
@@ -4818,7 +4817,7 @@ WHERE
                 Tools.SetThreadEnUS();
 
                 Tools.GrafanaSettings(out string power, out string temperature, out string length, out string pressure,
-				    out string language, out string URL_Admin, out string Range, out _, out _, out _);
+                    out string language, out string URL_Admin, out string Range, out _, out _, out _);
 
                 TimeSpan ts = DateTime.Now - lastTaskerWakeupfile;
 
@@ -5315,7 +5314,7 @@ WHERE
                 {
                     Tools.SetThreadEnUS();
                     HttpClient httpClientTeslaAPI = GetHttpClientTeslaAPI();
-                    using (var request = new HttpRequestMessage(HttpMethod.Post, new Uri( TelemetrySettings.TeslaHttpProxyURL + "/api/1/vehicles/fleet_status")))
+                    using (var request = new HttpRequestMessage(HttpMethod.Post, new Uri(TelemetrySettings.TeslaHttpProxyURL + "/api/1/vehicles/fleet_status")))
                     {
                         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", Tesla_token);
                         request.Content = content;
@@ -5391,3 +5390,4 @@ WHERE
         public bool fleetAPI;
     }
 }
+

@@ -3025,13 +3025,6 @@ PRIMARY KEY(id)
                 || GrafanaVersion == "13.2.3"
                 )
             {
-                if (!Tools.GetOsRelease().Contains("buster"))
-                {
-                    Logfile.Log("Grafana update suspended because of old OS:" + Tools.GetOsRelease());
-                    ExceptionlessClient.Default.CreateFeatureUsage("Grafana update suspended").FirstCarUserID().Submit();
-                    return;
-                }
-
                 // Runs synchronously (no fire-and-forget thread): the caller must not run
                 // grafana-cli / restart against the SQLite DB while the package is still
                 // being installed, otherwise several writers hit grafana.db at once
